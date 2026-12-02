@@ -1,15 +1,95 @@
 package water_test
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/refraction-networking/water/internal/log"
 
 	"github.com/refraction-networking/water"
 )
+
+const testListenerVersion = "test_listener_constructor"
+
+type listenerCaptureKey struct{}
+
+type listenerCapture struct {
+	listener       net.Listener
+	err            error
+	returnListener bool
+	panicValue     error
+}
+
+type testSocketListener struct {
+	water.UnimplementedListener
+	net.Listener
+}
+
+func init() {
+	err := water.RegisterWATMListener(testListenerVersion, func(ctx context.Context, cfg *water.Config) (water.Listener, error) {
+		capture := ctx.Value(listenerCaptureKey{}).(*listenerCapture)
+		capture.listener = cfg.NetworkListener
+		if capture.panicValue != nil {
+			panic(capture.panicValue)
+		}
+		if capture.returnListener {
+			return &testSocketListener{Listener: cfg.NetworkListener}, capture.err
+		}
+		return nil, capture.err
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+
+func TestListenContextSocketOwnership(t *testing.T) {
+	constructionErr := errors.New("listener construction failed")
+	constructorPanic := errors.New("listener constructor panic")
+	for _, tc := range []struct {
+		name           string
+		err            error
+		returnListener bool
+		wantPanic      error
+		deadlineErr    error
+	}{
+		{"error", constructionErr, false, nil, net.ErrClosed},
+		{"nil_listener", nil, false, nil, net.ErrClosed},
+		{"listener_with_error", constructionErr, true, nil, nil},
+		{"panic", nil, false, constructorPanic, net.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &listenerCapture{err: tc.err, returnListener: tc.returnListener, panicValue: tc.wantPanic}
+			ctx := context.WithValue(t.Context(), listenerCaptureKey{}, capture)
+			cfg := constructorConfig(t, wasmWithExport(testListenerVersion))
+			var listener water.Listener
+			var err error
+			func() {
+				defer func() {
+					if got := recover(); got != tc.wantPanic {
+						t.Errorf("ListenContext recovered %v, want %v", got, tc.wantPanic)
+					}
+				}()
+				listener, err = cfg.ListenContext(ctx, "tcp4", "127.0.0.1:0")
+			}()
+			if err != tc.err || (listener != nil) != tc.returnListener {
+				t.Errorf("ListenContext returned listener=%v, error=%v, want listener=%t, error=%v", listener, err, tc.returnListener, tc.err)
+			}
+			tcp, ok := capture.listener.(*net.TCPListener)
+			if !ok {
+				t.Fatalf("constructor received %T, want *net.TCPListener", capture.listener)
+			}
+			t.Cleanup(func() { _ = tcp.Close() })
+			if err := tcp.SetDeadline(time.Time{}); !errors.Is(err, tc.deadlineErr) {
+				t.Errorf("setting deadline on constructor socket returned %v, want %v", err, tc.deadlineErr)
+			}
+		})
+	}
+}
 
 func TestConfig_Clone(t *testing.T) {
 	t.Run("Nil Config", testConfigCloneNil)

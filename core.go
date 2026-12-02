@@ -41,10 +41,14 @@ type Core interface {
 	Context() context.Context
 
 	// ContextCancel cancels the base context used by the Core.
+	// It is safe to call concurrently with or after Close.
 	ContextCancel()
 
 	// Close closes the Core and releases all the resources
 	// associated with it.
+	// It attempts every teardown step even if one fails, returns one wrapped
+	// error for a single failure or joins multiple errors, and returns nil on
+	// later calls.
 	Close() error
 
 	// Exports dumps all the exported functions and globals which
@@ -195,17 +199,22 @@ func NewCore(config *Config) (Core, error) {
 func NewCoreWithContext(ctx context.Context, config *Config) (Core, error) {
 	var err error
 
+	wasm := config.WATMBinOrPanic()
 	c := &core{
 		config:        config,
 		importModules: make(map[string]wazero.HostModuleBuilder),
 	}
 
-	c.ctx, c.ctxCancel = context.WithCancel(ctx)
 	c.runtime = wazero.NewRuntimeWithConfig(ctx, config.RuntimeConfig().GetConfig())
 
-	if c.module, err = c.runtime.CompileModule(ctx, c.config.WATMBinOrPanic()); err != nil {
+	if c.module, err = c.runtime.CompileModule(ctx, wasm); err != nil {
+		_ = c.runtime.Close(ctx)
 		return nil, fmt.Errorf("water: (*Runtime).CompileModule returned error: %w", err)
 	}
+
+	childCtx, cancel := context.WithCancel(ctx)
+	c.ctx = childCtx
+	c.ctxCancel = sync.OnceFunc(cancel)
 
 	runtime.SetFinalizer(c, func(core *core) {
 		c.Close()
@@ -245,13 +254,12 @@ func (c *core) cleanup() {
 
 // Close implements Core.
 func (c *core) Close() error {
-	var closeErr error
+	var closeErrs []error
 
 	c.closeOnce.Do(func() {
 		if c.instance != nil {
 			if err := c.instance.Close(c.ctx); err != nil {
-				closeErr = fmt.Errorf("water: (*wazero/api.Module).Close returned error: %w", err)
-				return
+				closeErrs = append(closeErrs, fmt.Errorf("water: (*wazero/api.Module).Close returned error: %w", err))
 			}
 			c.instance = nil // TODO: force dropped
 			log.LDebugf(c.config.Logger(), "INSTANCE DROPPED")
@@ -259,8 +267,7 @@ func (c *core) Close() error {
 
 		if c.runtime != nil {
 			if err := c.runtime.Close(c.ctx); err != nil {
-				closeErr = fmt.Errorf("water: (*wazero.Runtime).Close returned error: %w", err)
-				return
+				closeErrs = append(closeErrs, fmt.Errorf("water: (*wazero.Runtime).Close returned error: %w", err))
 			}
 			c.runtime = nil // TODO: force dropped
 			log.LDebugf(c.config.Logger(), "RUNTIME DROPPED")
@@ -268,8 +275,7 @@ func (c *core) Close() error {
 
 		if c.module != nil {
 			if err := c.module.Close(c.ctx); err != nil {
-				closeErr = fmt.Errorf("water: (*wazero.CompiledModule).Close returned error: %w", err)
-				return
+				closeErrs = append(closeErrs, fmt.Errorf("water: (*wazero.CompiledModule).Close returned error: %w", err))
 			}
 			c.module = nil // TODO: force dropped
 			log.LDebugf(c.config.Logger(), "MODULE DROPPED")
@@ -277,7 +283,6 @@ func (c *core) Close() error {
 
 		if c.ctxCancel != nil {
 			c.ctxCancel()
-			c.ctxCancel = nil
 			log.LDebugf(c.config.Logger(), "CONTEXT CANCELED")
 		}
 
@@ -289,7 +294,10 @@ func (c *core) Close() error {
 		c.cleanup()
 	})
 
-	return closeErr
+	if len(closeErrs) == 1 {
+		return closeErrs[0]
+	}
+	return errors.Join(closeErrs...)
 }
 
 // Exports implements Core.

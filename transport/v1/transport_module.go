@@ -253,8 +253,10 @@ func (tm *TransportModule) Cleanup() {
 	tm._dial = nil
 	tm._accept = nil
 	tm._associate = nil
-	tm.backgroundWorker._ctrlpipe = nil
-	tm.backgroundWorker._start = nil
+	if tm.backgroundWorker != nil {
+		tm.backgroundWorker._ctrlpipe = nil
+		tm.backgroundWorker._start = nil
+	}
 }
 
 func (tm *TransportModule) Close() error {
@@ -665,7 +667,7 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 				log.LErrorf(tm.Core().Logger(), "water: dialer.Dial: %v", err)
 				return wasip1.EncodeWATERError(syscall.ENOTCONN) // not connected
 			}
-			fd, err = tm.PushConn(conn)
+			fd, err = tm.pushOwnedConn(conn)
 			if err != nil {
 				log.LErrorf(tm.Core().Logger(), "water: PushConn: %v", err)
 			}
@@ -697,7 +699,7 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 				log.LErrorf(tm.Core().Logger(), "water: dialer.DialFixed: %v", err)
 				return wasip1.EncodeWATERError(syscall.ENOTCONN) // not connected
 			}
-			fd, err = tm.PushConn(conn)
+			fd, err = tm.pushOwnedConn(conn)
 			if err != nil {
 				log.LErrorf(tm.Core().Logger(), "water: PushConn: %v", err)
 			}
@@ -725,7 +727,7 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 				log.LErrorf(tm.Core().Logger(), "water: listener.Accept: %v", err)
 				return wasip1.EncodeWATERError(syscall.ENOTCONN) // not connected
 			}
-			fd, err = tm.PushConn(conn)
+			fd, err = tm.pushOwnedConn(conn)
 			if err != nil {
 				log.LErrorf(tm.Core().Logger(), "water: PushConn: %v", err)
 			}
@@ -760,6 +762,15 @@ func (tm *TransportModule) PushConn(conn net.Conn) (fd int32, err error) {
 	return fd, nil
 }
 
+// pushOwnedConn takes ownership of conn. The module holds it on success and closes it on failure.
+func (tm *TransportModule) pushOwnedConn(conn net.Conn) (int32, error) {
+	fd, err := tm.PushConn(conn)
+	if err != nil && conn != nil {
+		_ = conn.Close()
+	}
+	return fd, err
+}
+
 // Worker spins up a worker thread for the WATM to run a blocking function, which is
 // expected to be the mainloop.
 //
@@ -782,14 +793,18 @@ func (tm *TransportModule) StartWorker() error {
 	} // host will Write to this pipe to cancel the worker
 
 	// push cancel pipe
-	ctrlPipeFd, err := tm.PushConn(ctrlConnR)
+	ctrlPipeFd, err := tm.pushOwnedConn(ctrlConnR)
 	if err != nil {
+		_ = ctrlConnW.Close()
+		tm.backgroundWorker.controlPipe = nil
 		return fmt.Errorf("water: pushing cancel pipe failed: %w", err)
 	}
 
 	// pass the fd to the WASM module
 	_, err = tm.backgroundWorker._ctrlpipe(ctrlPipeFd)
 	if err != nil {
+		_ = ctrlConnW.Close()
+		tm.backgroundWorker.controlPipe = nil
 		return fmt.Errorf("water: calling watm_ctrlpipe_v1: %w", err)
 	}
 

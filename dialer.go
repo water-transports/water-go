@@ -94,9 +94,8 @@ func NewDialer(c *Config) (Dialer, error) {
 // It automatically detects the version of the WebAssembly Transport
 // Module specified in the config.
 //
-// The context is passed to [NewCoreWithContext] and the registered versioned
-// dialer creation function to control the lifetime of the call to function
-// calls into the WebAssembly module.
+// The context is passed to the registered constructor and used for calls into
+// the WebAssembly module.
 // If the context is canceled or reaches its deadline, any current and future
 // function call will return with an error.
 // Call [WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to disable
@@ -105,7 +104,7 @@ func NewDialer(c *Config) (Dialer, error) {
 // The context SHOULD be used as the default context for call to [Dialer.Dial]
 // by the dialer implementation.
 func NewDialerWithContext(ctx context.Context, c *Config) (Dialer, error) {
-	core, err := NewCoreWithContext(ctx, c)
+	exports, err := watmExports(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +114,7 @@ func NewDialerWithContext(ctx context.Context, c *Config) (Dialer, error) {
 	//
 	// TODO: detect the version of the WebAssembly Transport Module
 	// in a more organized way.
-	for exportName := range core.Exports() {
+	for exportName := range exports {
 		if f, ok := knownDialerVersions[exportName]; ok {
 			return f(ctx, c)
 		}
@@ -181,14 +180,17 @@ func RegisterWATMFixedDialer(name string, dialer newFixedDialerFunc) error {
 	return nil
 }
 
+// NewFixedDialerWithContext detects the WebAssembly module version. It passes
+// the context to the registered fixed-dialer constructor, which uses it for calls
+// into the module.
 func NewFixedDialerWithContext(ctx context.Context, cfg *Config) (FixedDialer, error) {
-	core, err := NewCoreWithContext(ctx, cfg)
+	exports, err := watmExports(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	// Sniff the version of the dialer
-	for exportName := range core.Exports() {
+	for exportName := range exports {
 		if f, ok := knownFixedDialerVersions[exportName]; ok {
 			return f(ctx, cfg)
 		}

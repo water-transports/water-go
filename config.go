@@ -157,12 +157,20 @@ func (c *Config) Listen(network, address string) (Listener, error) {
 // ListenContext creates a new Listener from the config on the specified network
 // and address with the given context.
 //
+// ListenContext closes the socket when construction returns no listener, and any
+// returned listener owns the socket even if construction also returns an error.
+//
 // For now, only TCP is supported.
-func (c *Config) ListenContext(ctx context.Context, network, address string) (Listener, error) {
+func (c *Config) ListenContext(ctx context.Context, network, address string) (listener Listener, err error) {
 	lis, err := net.Listen(network, address)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if listener == nil {
+			_ = lis.Close()
+		}
+	}()
 
 	config := c.Clone()
 	config.NetworkListener = lis

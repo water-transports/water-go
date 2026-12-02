@@ -89,15 +89,14 @@ func NewListener(c *Config) (Listener, error) {
 // It automatically detects the version of the WebAssembly Transport
 // Module specified in the config.
 //
-// The context is passed to [NewCoreWithContext] and the registered versioned
-// listener creation function to control the lifetime of the call to function
-// calls into the WebAssembly module.
+// The context is passed to the registered constructor and used for calls into
+// the WebAssembly module.
 // If the context is canceled or reaches its deadline, any current and future
 // function call will return with an error.
 // Call [WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to disable
 // this behavior.
 func NewListenerWithContext(ctx context.Context, c *Config) (Listener, error) {
-	core, err := NewCoreWithContext(ctx, c)
+	exports, err := watmExports(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +106,7 @@ func NewListenerWithContext(ctx context.Context, c *Config) (Listener, error) {
 	//
 	// TODO: detect the version of the WebAssembly Transport Module
 	// in a more organized way.
-	for exportName := range core.Exports() {
+	for exportName := range exports {
 		if f, ok := knownListenerVersions[exportName]; ok {
 			return f(ctx, c)
 		}

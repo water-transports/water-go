@@ -214,6 +214,18 @@ func NewCoreWithContext(ctx context.Context, config *Config) (Core, error) {
 	return c, nil
 }
 
+func watmExports(ctx context.Context, config *Config) (map[string]api.ExternType, error) {
+	rt := wazero.NewRuntimeWithConfig(ctx, config.RuntimeConfig().GetConfig())
+	defer rt.Close(ctx)
+
+	module, err := rt.CompileModule(ctx, config.WATMBinOrPanic())
+	if err != nil {
+		return nil, fmt.Errorf("water: (*Runtime).CompileModule returned error: %w", err)
+	}
+	// Closing the compiled module would evict the shared cache entry.
+	return module.AllExports(), nil
+}
+
 // Config implements Core.
 func (c *core) Config() *Config {
 	return c.config

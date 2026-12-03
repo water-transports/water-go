@@ -242,8 +242,10 @@ func (tm *TransportModule) Cleanup() {
 	tm._dial = nil
 	tm._accept = nil
 	tm._associate = nil
-	tm.backgroundWorker._cancel_with = nil
-	tm.backgroundWorker._worker = nil
+	if tm.backgroundWorker != nil {
+		tm.backgroundWorker._cancel_with = nil
+		tm.backgroundWorker._worker = nil
+	}
 }
 
 func (tm *TransportModule) Close() error {
@@ -320,7 +322,7 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *ManagedDialer, listener 
 				log.LErrorf(tm.Core().Logger(), "water: dialer.Dial: %v", err)
 				return wasip1.EncodeWATERError(syscall.ENOTCONN) // not connected
 			}
-			fd, err = tm.PushConn(conn)
+			fd, err = tm.pushOwnedConn(conn)
 			if err != nil {
 				log.LErrorf(tm.Core().Logger(), "water: PushConn: %v", err)
 			}
@@ -346,7 +348,7 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *ManagedDialer, listener 
 				log.LErrorf(tm.Core().Logger(), "water: listener.Accept: %v", err)
 				return wasip1.EncodeWATERError(syscall.ENOTCONN) // not connected
 			}
-			fd, err = tm.PushConn(conn)
+			fd, err = tm.pushOwnedConn(conn)
 			if err != nil {
 				log.LErrorf(tm.Core().Logger(), "water: PushConn: %v", err)
 			}
@@ -635,14 +637,18 @@ func (tm *TransportModule) Worker() error {
 	tm.backgroundWorker.cancelSocket = cancelConnW // host will Write to this pipe to cancel the worker
 
 	// push cancel pipe
-	cancelPipeFd, err := tm.PushConn(cancelConnR)
+	cancelPipeFd, err := tm.pushOwnedConn(cancelConnR)
 	if err != nil {
+		_ = cancelConnW.Close()
+		tm.backgroundWorker.cancelSocket = nil
 		return fmt.Errorf("water: pushing cancel pipe failed: %w", err)
 	}
 
 	// pass the fd to the WASM module
 	_, err = tm.backgroundWorker._cancel_with(cancelPipeFd)
 	if err != nil {
+		_ = cancelConnW.Close()
+		tm.backgroundWorker.cancelSocket = nil
 		return fmt.Errorf("water: calling _water_cancel_with: %w", err)
 	}
 
@@ -719,6 +725,15 @@ func (tm *TransportModule) PushConn(conn net.Conn) (fd int32, err error) {
 	tm.pushedConnMutex.Unlock()
 
 	return fd, nil
+}
+
+// pushOwnedConn takes ownership of conn. The module holds it on success and closes it on failure.
+func (tm *TransportModule) pushOwnedConn(conn net.Conn) (int32, error) {
+	fd, err := tm.PushConn(conn)
+	if err != nil && conn != nil {
+		_ = conn.Close()
+	}
+	return fd, err
 }
 
 func (tm *TransportModule) GetPushedConn(fd int32) net.Conn {

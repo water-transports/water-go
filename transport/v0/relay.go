@@ -89,7 +89,7 @@ func (r *Relay) RelayTo(network, address string) error {
 }
 
 // ListenAndRelayTo implements [water.Relay].
-func (r *Relay) ListenAndRelayTo(lnetwork, laddress, rnetwork, raddress string) error {
+func (r *Relay) ListenAndRelayTo(lnetwork, laddress, rnetwork, raddress string) (err error) {
 	if !r.running.CompareAndSwap(false, true) {
 		return water.ErrRelayAlreadyStarted
 	}
@@ -99,6 +99,12 @@ func (r *Relay) ListenAndRelayTo(lnetwork, laddress, rnetwork, raddress string) 
 	if err != nil {
 		return err
 	}
+
+	defer func() {
+		if err != nil {
+			_ = lis.Close()
+		}
+	}()
 
 	config := r.config.Clone()
 	config.NetworkListener = lis

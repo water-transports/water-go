@@ -44,6 +44,8 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 	conn := &Conn{
 		tm: tm,
 	}
+	var reverseCallerConn, callerConn *net.TCPConn
+	defer func() { conn.closeOnSetupError(err, reverseCallerConn, callerConn) }()
 
 	dialer := NewManagedDialer(network, address, core.Config().NetworkDialerFuncOrDefault())
 
@@ -55,7 +57,7 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 		return nil, err
 	}
 
-	reverseCallerConn, callerConn, err := socket.TCPConnPair()
+	reverseCallerConn, callerConn, err = socket.TCPConnPair()
 	// wasmCallerConn, conn.uoConn, err = socket.TCPConnPair()
 	if err != nil {
 		if reverseCallerConn == nil || callerConn == nil {
@@ -71,14 +73,14 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 		return nil, err
 	}
 
+	if err := conn.tm.Worker(); err != nil {
+		return nil, err
+	}
+
 	// safety: we need to watch for the blocking worker thread's status.
 	// If it returns, no further data can be processed by the WASM module
 	// and we need to close this connection in that case.
 	go conn.closeOnWorkerError()
-
-	if err := conn.tm.Worker(); err != nil {
-		return nil, err
-	}
 
 	return conn, nil
 }
@@ -90,6 +92,8 @@ func accept(core water.Core) (c water.Conn, err error) {
 	conn := &Conn{
 		tm: tm,
 	}
+	var reverseCallerConn, callerConn *net.TCPConn
+	defer func() { conn.closeOnSetupError(err, reverseCallerConn, callerConn) }()
 
 	if err = conn.tm.LinkNetworkInterface(nil, core.Config().NetworkListenerOrPanic()); err != nil {
 		return nil, err
@@ -99,7 +103,7 @@ func accept(core water.Core) (c water.Conn, err error) {
 		return nil, err
 	}
 
-	reverseCallerConn, callerConn, err := socket.TCPConnPair()
+	reverseCallerConn, callerConn, err = socket.TCPConnPair()
 	if err != nil {
 		if reverseCallerConn == nil || callerConn == nil {
 			return nil, fmt.Errorf("water: socket.TCPConnPair returned error: %w", err)
@@ -117,14 +121,14 @@ func accept(core water.Core) (c water.Conn, err error) {
 		return nil, err
 	}
 
+	if err := conn.tm.Worker(); err != nil {
+		return nil, err
+	}
+
 	// safety: we need to watch for the blocking worker thread's status.
 	// If it returns, no further data can be processed by the WASM module
 	// and we need to close this connection in that case.
 	go conn.closeOnWorkerError()
-
-	if err := conn.tm.Worker(); err != nil {
-		return nil, err
-	}
 
 	return conn, nil
 }
@@ -134,6 +138,7 @@ func relay(core water.Core, network, address string) (c water.Conn, err error) {
 	conn := &Conn{
 		tm: tm,
 	}
+	defer func() { conn.closeOnSetupError(err) }()
 
 	dialer := NewManagedDialer(network, address, core.Config().NetworkDialerFuncOrDefault())
 
@@ -149,16 +154,28 @@ func relay(core water.Core, network, address string) (c water.Conn, err error) {
 		return nil, err
 	}
 
+	if err := conn.tm.Worker(); err != nil {
+		return nil, err
+	}
+
 	// safety: we need to watch for the blocking worker thread's status.
 	// If it returns, no further data can be processed by the WASM module
 	// and we need to close this connection in that case.
 	go conn.closeOnWorkerError()
 
-	if err := conn.tm.Worker(); err != nil {
-		return nil, err
-	}
-
 	return conn, nil
+}
+
+func (c *Conn) closeOnSetupError(err error, sockets ...*net.TCPConn) {
+	if err == nil {
+		return
+	}
+	_ = c.Close()
+	for _, sock := range sockets {
+		if sock != nil {
+			_ = sock.Close()
+		}
+	}
 }
 
 func (c *Conn) closeOnWorkerError() {

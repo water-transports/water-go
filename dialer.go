@@ -35,7 +35,7 @@ type Dialer interface {
 type newDialerFunc func(context.Context, *Config) (Dialer, error)
 
 var (
-	knownDialerVersions = make(map[string]newDialerFunc)
+	knownDialerVersions = make(map[string]watmFactory[Dialer])
 
 	ErrDialerAlreadyRegistered = errors.New("water: dialer already registered")
 	ErrDialerVersionNotFound   = errors.New("water: dialer version not found")
@@ -74,7 +74,16 @@ func RegisterWATMDialer(version string, dialer newDialerFunc) error {
 	if _, ok := knownDialerVersions[version]; ok {
 		return ErrDialerAlreadyRegistered
 	}
-	knownDialerVersions[version] = dialer
+	knownDialerVersions[version] = watmFactory[Dialer]{legacy: dialer}
+	return nil
+}
+
+// RegisterWATMSharedDialer registers a constructor that takes ownership of the shared runtime on success.
+func RegisterWATMSharedDialer(version string, factory func(context.Context, *Config, *SharedRuntime) (Dialer, error)) error {
+	if _, ok := knownDialerVersions[version]; ok {
+		return ErrDialerAlreadyRegistered
+	}
+	knownDialerVersions[version] = watmFactory[Dialer]{shared: factory}
 	return nil
 }
 
@@ -104,23 +113,7 @@ func NewDialer(c *Config) (Dialer, error) {
 // The context SHOULD be used as the default context for call to [Dialer.Dial]
 // by the dialer implementation.
 func NewDialerWithContext(ctx context.Context, c *Config) (Dialer, error) {
-	exports, err := watmExports(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-
-	// Search through all exported names and match them to potential
-	// Dialer versions.
-	//
-	// TODO: detect the version of the WebAssembly Transport Module
-	// in a more organized way.
-	for exportName := range exports {
-		if f, ok := knownDialerVersions[exportName]; ok {
-			return f(ctx, c)
-		}
-	}
-
-	return nil, ErrDialerVersionNotFound
+	return newVersionedTransport(ctx, c, knownDialerVersions, ErrDialerVersionNotFound)
 }
 
 // FixedDialer acts like a dialer, despite the fact that the destination is managed by
@@ -146,7 +139,7 @@ type FixedDialer interface {
 type newFixedDialerFunc func(context.Context, *Config) (FixedDialer, error)
 
 var (
-	knownFixedDialerVersions = make(map[string]newFixedDialerFunc)
+	knownFixedDialerVersions = make(map[string]watmFactory[FixedDialer])
 
 	ErrFixedDialerAlreadyRegistered = errors.New("water: free dialer already registered")
 	ErrFixedDialerVersionNotFound   = errors.New("water: free dialer version not found")
@@ -176,7 +169,16 @@ func RegisterWATMFixedDialer(name string, dialer newFixedDialerFunc) error {
 	if _, ok := knownFixedDialerVersions[name]; ok {
 		return ErrFixedDialerAlreadyRegistered
 	}
-	knownFixedDialerVersions[name] = dialer
+	knownFixedDialerVersions[name] = watmFactory[FixedDialer]{legacy: dialer}
+	return nil
+}
+
+// RegisterWATMSharedFixedDialer registers a constructor that takes ownership of the shared runtime on success.
+func RegisterWATMSharedFixedDialer(version string, factory func(context.Context, *Config, *SharedRuntime) (FixedDialer, error)) error {
+	if _, ok := knownFixedDialerVersions[version]; ok {
+		return ErrFixedDialerAlreadyRegistered
+	}
+	knownFixedDialerVersions[version] = watmFactory[FixedDialer]{shared: factory}
 	return nil
 }
 
@@ -184,17 +186,5 @@ func RegisterWATMFixedDialer(name string, dialer newFixedDialerFunc) error {
 // the context to the registered fixed-dialer constructor, which uses it for calls
 // into the module.
 func NewFixedDialerWithContext(ctx context.Context, cfg *Config) (FixedDialer, error) {
-	exports, err := watmExports(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	// Sniff the version of the dialer
-	for exportName := range exports {
-		if f, ok := knownFixedDialerVersions[exportName]; ok {
-			return f(ctx, cfg)
-		}
-	}
-
-	return nil, ErrFixedDialerVersionNotFound
+	return newVersionedTransport(ctx, cfg, knownFixedDialerVersions, ErrFixedDialerVersionNotFound)
 }

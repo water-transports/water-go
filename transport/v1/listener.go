@@ -10,7 +10,7 @@ import (
 )
 
 func init() {
-	err := water.RegisterWATMListener("watm_accept_v1", NewListenerWithContext)
+	err := water.RegisterWATMSharedListener("watm_accept_v1", newListener)
 	if err != nil {
 		panic(err)
 	}
@@ -19,8 +19,9 @@ func init() {
 // Listener implements [water.Listener] utilizing Water WATM API v1.
 type Listener struct {
 	config *water.Config
-	closed *atomic.Bool
+	closed atomic.Bool
 	ctx    context.Context
+	shared *water.SharedRuntime
 
 	water.UnimplementedListener // embedded to ensure forward compatibility
 }
@@ -29,26 +30,30 @@ type Listener struct {
 //
 // Deprecated: use [NewListenerWithContext] instead.
 func NewListener(c *water.Config) (water.Listener, error) {
-	return &Listener{
-		config: c.Clone(),
-		closed: new(atomic.Bool),
-	}, nil
+	return NewListenerWithContext(context.Background(), c)
 }
 
 // NewListenerWithContext creates a new [water.Listener] from the [water.Config] with
 // the given [context.Context].
 //
-// The context is passed to [water.NewCoreWithContext] to control the lifetime of
-// the call to function calls into the WebAssembly module.
+// The context controls calls into each accepted connection's WebAssembly module.
 // If the context is canceled or reaches its deadline, any current and future
 // function call will return with an error.
 // Call [water.WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to
 // disable this behavior.
 func NewListenerWithContext(ctx context.Context, c *water.Config) (water.Listener, error) {
+	shared, err := water.NewSharedRuntime(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	return newListener(ctx, c, shared)
+}
+
+func newListener(ctx context.Context, c *water.Config, shared *water.SharedRuntime) (water.Listener, error) {
 	return &Listener{
 		config: c.Clone(),
-		closed: new(atomic.Bool),
 		ctx:    ctx,
+		shared: shared,
 	}, nil
 }
 
@@ -69,6 +74,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 // Implements [net.Listener].
 func (l *Listener) Close() error {
 	if l.closed.CompareAndSwap(false, true) {
+		l.shared.Release()
 		return l.config.NetworkListener.Close()
 	}
 	return nil
@@ -90,16 +96,10 @@ func (l *Listener) AcceptWATER() (water.Conn, error) {
 		return nil, fmt.Errorf("water: listener is closed")
 	}
 
-	if l.config == nil {
-		return nil, fmt.Errorf("water: accept with nil config is not allowed")
-	}
-
-	var core water.Core
-	var err error
-	core, err = water.NewCoreWithContext(l.ctx, l.config)
+	core, err := l.shared.NewCore(l.ctx, l.config)
 	if err != nil {
 		return nil, err
 	}
 
-	return accept(core)
+	return accept(core, l.shared)
 }

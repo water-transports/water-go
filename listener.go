@@ -39,7 +39,7 @@ type Listener interface {
 type newListenerFunc func(context.Context, *Config) (Listener, error)
 
 var (
-	knownListenerVersions = make(map[string]newListenerFunc)
+	knownListenerVersions = make(map[string]watmFactory[Listener])
 
 	ErrListenerAlreadyRegistered = errors.New("water: listener already registered")
 	ErrListenerVersionNotFound   = errors.New("water: listener version not found")
@@ -69,7 +69,16 @@ func RegisterWATMListener(version string, listener newListenerFunc) error {
 	if _, ok := knownListenerVersions[version]; ok {
 		return ErrListenerAlreadyRegistered
 	}
-	knownListenerVersions[version] = listener
+	knownListenerVersions[version] = watmFactory[Listener]{legacy: listener}
+	return nil
+}
+
+// RegisterWATMSharedListener registers a constructor that takes ownership of the shared runtime on success.
+func RegisterWATMSharedListener(version string, factory func(context.Context, *Config, *SharedRuntime) (Listener, error)) error {
+	if _, ok := knownListenerVersions[version]; ok {
+		return ErrListenerAlreadyRegistered
+	}
+	knownListenerVersions[version] = watmFactory[Listener]{shared: factory}
 	return nil
 }
 
@@ -96,21 +105,5 @@ func NewListener(c *Config) (Listener, error) {
 // Call [WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to disable
 // this behavior.
 func NewListenerWithContext(ctx context.Context, c *Config) (Listener, error) {
-	exports, err := watmExports(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-
-	// Search through all exported names and match them to potential
-	// Listener versions.
-	//
-	// TODO: detect the version of the WebAssembly Transport Module
-	// in a more organized way.
-	for exportName := range exports {
-		if f, ok := knownListenerVersions[exportName]; ok {
-			return f(ctx, c)
-		}
-	}
-
-	return nil, ErrListenerVersionNotFound
+	return newVersionedTransport(ctx, c, knownListenerVersions, ErrListenerVersionNotFound)
 }

@@ -83,6 +83,7 @@ type Core interface {
 	// is undefined.
 	//
 	// This function can be called ONLY BEFORE calling Instantiate().
+	// It returns an error on cores created by [SharedRuntime.NewCore].
 	ImportFunction(module, name string, f any) error
 
 	// InsertConn inserts a net.Conn into the WebAssembly Transport
@@ -173,6 +174,8 @@ type core struct {
 	importModules map[string]wazero.HostModuleBuilder
 
 	closeOnce sync.Once
+	shared    *SharedRuntime
+	hosts     hostFuncs
 }
 
 // NewCore creates a new Core with the given config.
@@ -223,16 +226,15 @@ func NewCoreWithContext(ctx context.Context, config *Config) (Core, error) {
 	return c, nil
 }
 
-func watmExports(ctx context.Context, config *Config) (map[string]api.ExternType, error) {
+func compileWATM(ctx context.Context, config *Config) (wazero.Runtime, wazero.CompiledModule, error) {
+	wasm := config.WATMBinOrPanic()
 	rt := wazero.NewRuntimeWithConfig(ctx, config.RuntimeConfig().GetConfig())
-	defer rt.Close(ctx)
-
-	module, err := rt.CompileModule(ctx, config.WATMBinOrPanic())
+	module, err := rt.CompileModule(ctx, wasm)
 	if err != nil {
-		return nil, fmt.Errorf("water: (*Runtime).CompileModule returned error: %w", err)
+		_ = rt.Close(ctx)
+		return nil, nil, fmt.Errorf("water: (*Runtime).CompileModule returned error: %w", err)
 	}
-	// Closing the compiled module would evict the shared cache entry.
-	return module.AllExports(), nil
+	return rt, module, nil
 }
 
 // Config implements Core.
@@ -269,29 +271,38 @@ func (c *core) Close() error {
 	var closeErrs []error
 
 	c.closeOnce.Do(func() {
+		if c.shared != nil {
+			defer c.shared.coreClosed()
+		}
 		if c.instance != nil {
 			if err := c.instance.Close(c.ctx); err != nil {
 				closeErrs = append(closeErrs, fmt.Errorf("water: (*wazero/api.Module).Close returned error: %w", err))
+			}
+			if c.shared != nil {
+				c.shared.mu.Lock()
+				delete(c.shared.hosts, c.instance)
+				c.shared.mu.Unlock()
 			}
 			c.instance = nil // TODO: force dropped
 			log.LDebugf(c.config.Logger(), "INSTANCE DROPPED")
 		}
 
-		if c.runtime != nil {
+		if c.shared == nil && c.runtime != nil {
 			if err := c.runtime.Close(c.ctx); err != nil {
 				closeErrs = append(closeErrs, fmt.Errorf("water: (*wazero.Runtime).Close returned error: %w", err))
 			}
-			c.runtime = nil // TODO: force dropped
 			log.LDebugf(c.config.Logger(), "RUNTIME DROPPED")
 		}
 
-		if c.module != nil {
+		if c.shared == nil && c.module != nil {
 			if err := c.module.Close(c.ctx); err != nil {
 				closeErrs = append(closeErrs, fmt.Errorf("water: (*wazero.CompiledModule).Close returned error: %w", err))
 			}
-			c.module = nil // TODO: force dropped
 			log.LDebugf(c.config.Logger(), "MODULE DROPPED")
 		}
+		c.runtime = nil
+		c.module = nil
+		c.hosts = hostFuncs{}
 
 		if c.ctxCancel != nil {
 			c.ctxCancel()
@@ -354,6 +365,9 @@ func (c *core) ImportedFunctions() map[string]map[string]api.FunctionDefinition 
 
 // ImportFunction implements Core.
 func (c *core) ImportFunction(module, name string, f any) error {
+	if c.shared != nil {
+		return errSharedImportFunction
+	}
 	if c.instance != nil {
 		return fmt.Errorf("water: cannot import function after instantiation")
 	}
@@ -389,6 +403,9 @@ func (c *core) ImportFunction(module, name string, f any) error {
 
 // Instantiate implements Core.
 func (c *core) Instantiate() (err error) {
+	if c.runtime == nil {
+		return errors.New("water: core is closed")
+	}
 	if c.instance != nil {
 		return fmt.Errorf("water: double instantiation is not allowed")
 	}
@@ -400,9 +417,15 @@ func (c *core) Instantiate() (err error) {
 		}
 	}
 
+	config := c.config
+	if c.shared != nil {
+		local := *config
+		local.ModuleConfigFactory = config.ModuleConfigFactory.Clone()
+		config = &local
+	}
 	// If TransportModuleConfig is set, we pass the config to the runtime.
 	if c.config.TransportModuleConfig != nil {
-		mc := c.config.ModuleConfig()
+		mc := config.ModuleConfig()
 		fsCfg := mc.GetFSConfig()
 		if fsCfg == nil {
 			fsCfg = wazero.NewFSConfig()
@@ -424,11 +447,20 @@ func (c *core) Instantiate() (err error) {
 		log.LWarnf(c.config.Logger(), "water: TransportModuleConfig is not set, skipping...")
 	}
 
-	if c.instance, err = c.runtime.InstantiateModule(
-		c.ctx,
-		c.module,
-		c.config.ModuleConfig().GetConfig()); err != nil {
+	moduleConfig := config.ModuleConfig().GetConfig()
+	if c.shared != nil {
+		// Anonymous guests can coexist in the same store.
+		moduleConfig = moduleConfig.WithName("")
+	}
+	instance, err := c.runtime.InstantiateModule(c.ctx, c.module, moduleConfig)
+	if err != nil {
 		return fmt.Errorf("water: (*Runtime).InstantiateWithConfig returned error: %w", err)
+	}
+	c.instance = instance
+	if c.shared != nil {
+		c.shared.mu.Lock()
+		c.shared.hosts[instance] = c.hosts
+		c.shared.mu.Unlock()
 	}
 
 	return nil
@@ -487,6 +519,9 @@ func (c *core) ReadIovs(iovs, iovsLen int32, buf []byte) (n int, err error) {
 
 // WASIPreview1 implements Core.
 func (c *core) WASIPreview1() error {
+	if c.shared != nil {
+		return nil
+	}
 	if _, err := wasi_snapshot_preview1.Instantiate(c.ctx, c.runtime); err != nil {
 		return fmt.Errorf("water: wazero/imports/wasi_snapshot_preview1.Instantiate returned error: %w", err)
 	}

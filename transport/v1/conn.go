@@ -38,7 +38,7 @@ type Conn struct {
 }
 
 // dialFixed connects to a network address specified bv the WATM.
-func dialFixed(core water.Core) (c water.Conn, err error) {
+func dialFixed(core water.Core, shared *water.SharedRuntime) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -51,7 +51,7 @@ func dialFixed(core water.Core) (c water.Conn, err error) {
 		addressValidator: core.Config().DialedAddressValidator,
 	}
 
-	if err = conn.tm.LinkNetworkInterface(dialer, nil); err != nil {
+	if err = conn.tm.linkNetworkInterface(dialer, nil, shared); err != nil {
 		return nil, err
 	}
 
@@ -88,7 +88,7 @@ func dialFixed(core water.Core) (c water.Conn, err error) {
 }
 
 // dial dials the network address specified using the WATM.
-func dial(core water.Core, network, address string) (c water.Conn, err error) {
+func dial(core water.Core, shared *water.SharedRuntime, network, address string) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -107,7 +107,7 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 		},
 	}
 
-	if err = conn.tm.LinkNetworkInterface(dialer, nil); err != nil {
+	if err = conn.tm.linkNetworkInterface(dialer, nil, shared); err != nil {
 		return nil, err
 	}
 
@@ -145,7 +145,7 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 
 // accept accepts the network connection using through the WASM module
 // while using the net.Listener specified in core.config.
-func accept(core water.Core) (c water.Conn, err error) {
+func accept(core water.Core, shared *water.SharedRuntime) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -153,7 +153,7 @@ func accept(core water.Core) (c water.Conn, err error) {
 	var reverseCallerConn, callerConn *net.TCPConn
 	defer func() { conn.closeOnSetupError(err, reverseCallerConn, callerConn) }()
 
-	if err = conn.tm.LinkNetworkInterface(nil, core.Config().NetworkListenerOrPanic()); err != nil {
+	if err = conn.tm.linkNetworkInterface(nil, core.Config().NetworkListenerOrPanic(), shared); err != nil {
 		return nil, err
 	}
 
@@ -191,7 +191,7 @@ func accept(core water.Core) (c water.Conn, err error) {
 	return conn, nil
 }
 
-func relay(core water.Core, network, address string) (c water.Conn, err error) {
+func relay(core water.Core, shared *water.SharedRuntime, network, address string) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -209,7 +209,7 @@ func relay(core water.Core, network, address string) (c water.Conn, err error) {
 		},
 	}
 
-	if err = conn.tm.LinkNetworkInterface(dialer, core.Config().NetworkListenerOrPanic()); err != nil {
+	if err = conn.tm.linkNetworkInterface(dialer, core.Config().NetworkListenerOrPanic(), shared); err != nil {
 		return nil, err
 	}
 
@@ -265,6 +265,9 @@ func (c *Conn) closeOnWorkerError() {
 		c.Close()
 	} else {
 		log.LDebugf(core.Logger(), "water: WATMv1: worker thread returned")
+		if c.callerConn == nil { // The relay owns this connection.
+			c.Close()
+		}
 	}
 }
 

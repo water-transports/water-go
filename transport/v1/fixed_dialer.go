@@ -2,30 +2,41 @@ package v1
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"runtime"
 
 	"github.com/refraction-networking/water"
 )
 
 func init() {
-	err := water.RegisterWATMFixedDialer("watm_dial_fixed_v1", NewFixedDialerWithContext)
+	err := water.RegisterWATMSharedFixedDialer("watm_dial_fixed_v1", newFixedDialer)
 	if err != nil {
 		panic(err)
 	}
 }
 
+// FixedDialer implements [water.FixedDialer] using WATM API v1.
 type FixedDialer struct {
 	config *water.Config
 	ctx    context.Context
+	shared *water.SharedRuntime
 
 	water.UnimplementedFixedDialer // embedded to ensure forward compatibility
 }
 
+// NewFixedDialerWithContext creates a fixed dialer with ctx as its default dial context.
 func NewFixedDialerWithContext(ctx context.Context, c *water.Config) (water.FixedDialer, error) {
-	return &FixedDialer{
-		config: c.Clone(),
-		ctx:    ctx,
-	}, nil
+	shared, err := water.NewSharedRuntime(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	return newFixedDialer(ctx, c, shared)
+}
+
+func newFixedDialer(ctx context.Context, c *water.Config, shared *water.SharedRuntime) (water.FixedDialer, error) {
+	f := &FixedDialer{config: c.Clone(), ctx: ctx, shared: shared}
+	runtime.AddCleanup(f, (*water.SharedRuntime).Release, shared)
+	return f, nil
 }
 
 func (f *FixedDialer) DialFixed() (conn water.Conn, err error) {
@@ -33,26 +44,16 @@ func (f *FixedDialer) DialFixed() (conn water.Conn, err error) {
 }
 
 func (f *FixedDialer) DialFixedContext(ctx context.Context) (conn water.Conn, err error) {
-	if f.config == nil {
-		return nil, fmt.Errorf("water: dialing with nil config is not allowed")
+	if f.shared == nil {
+		return nil, errors.New("water: dialing with nil config is not allowed")
 	}
-
-	ctxReady, dialFixedReady := context.WithCancel(context.Background())
-	go func() {
-		defer dialFixedReady()
-		var core water.Core
-		core, err = water.NewCoreWithContext(ctx, f.config)
+	return dialWithContext(ctx, func() (water.Conn, error) {
+		shared := f.shared
+		core, err := shared.NewCore(ctx, f.config)
+		runtime.KeepAlive(f)
 		if err != nil {
-			return
+			return nil, err
 		}
-
-		conn, err = dialFixed(core)
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-ctxReady.Done():
-		return conn, err
-	}
+		return dialFixed(core, shared)
+	})
 }

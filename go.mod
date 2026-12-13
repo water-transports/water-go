@@ -7,7 +7,7 @@ retract (
 	v0.6.0 // bad LICENSE naming
 )
 
-replace github.com/tetratelabs/wazero => github.com/water-transports/wazero v1.11.0-w
+replace github.com/tetratelabs/wazero => github.com/water-transports/wazero v1.11.0-w.1
 
 require (
 	github.com/gaukas/wazerofs v0.1.0

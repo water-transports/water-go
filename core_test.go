@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"weak"
 
 	"github.com/tetratelabs/wazero"
@@ -268,5 +269,44 @@ func insertClosedCoreTestFile(t *testing.T, dir string, instance api.Module) {
 	}
 	if !inserted {
 		t.Fatal("could not insert file into module")
+	}
+}
+
+func TestCoreCollectedAfterClose(t *testing.T) {
+	ref := func() weak.Pointer[core] {
+		created, err := NewCoreWithContext(t.Context(), testCoreConfig(t, emptyCoreTestWASM))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := created.(*core)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return weak.Make(c)
+	}()
+
+	for i := 0; i < 10 && ref.Value() != nil; i++ {
+		runtime.GC()
+	}
+	if ref.Value() != nil {
+		t.Error("closed core is never collected")
+	}
+}
+
+func TestCoreFinalizerClosesUnreachableCore(t *testing.T) {
+	ctx := func() context.Context {
+		c, err := NewCoreWithContext(t.Context(), testCoreConfig(t, emptyCoreTestWASM))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Context() // canceled when the core is closed
+	}()
+
+	for i := 0; i < 100 && ctx.Err() == nil; i++ {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ctx.Err() == nil {
+		t.Error("finalizer did not close an unreachable core")
 	}
 }

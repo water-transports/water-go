@@ -11,6 +11,7 @@ import (
 	"weak"
 
 	"github.com/refraction-networking/water"
+	"github.com/tetratelabs/wazero"
 )
 
 //go:embed testdata/plain.wasm
@@ -37,10 +38,15 @@ func TestConnCloseReleasesTransportModule(t *testing.T) {
 		}
 	}()
 
-	dialer, err := NewDialerWithContext(t.Context(), &water.Config{
+	// A compilation cache of its own, closed before the check: wazero's cache sometimes keeps
+	// the most recent connection reachable until the cache is closed.
+	cache := wazero.NewCompilationCache()
+	config := &water.Config{
 		TransportModuleBin: wasmPlainInternal,
 		OverrideLogger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	}
+	config.RuntimeConfig().SetCompilationCache(cache)
+	dialer, err := NewDialerWithContext(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +62,9 @@ func TestConnCloseReleasesTransportModule(t *testing.T) {
 		}
 		return ref
 	}()
+	if err := cache.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 
 	// The worker goroutine lets go of the TransportModule shortly after Close.
 	for i := 0; i < 100 && ref.Value() != nil; i++ {

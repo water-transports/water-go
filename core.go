@@ -216,8 +216,10 @@ func NewCoreWithContext(ctx context.Context, config *Config) (Core, error) {
 	c.ctx = childCtx
 	c.ctxCancel = sync.OnceFunc(cancel)
 
+	// The finalizer must use its argument: if it captured c, c would always be reachable
+	// and never collected.
 	runtime.SetFinalizer(c, func(core *core) {
-		c.Close()
+		core.Close()
 	})
 
 	return c, nil
@@ -304,6 +306,9 @@ func (c *core) Close() error {
 		}
 
 		c.cleanup()
+
+		// Nothing is left for the finalizer to do.
+		runtime.SetFinalizer(c, nil)
 	})
 
 	if len(closeErrs) == 1 {

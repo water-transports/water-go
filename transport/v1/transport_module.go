@@ -253,6 +253,7 @@ func (tm *TransportModule) Cleanup() {
 	tm._dial = nil
 	tm._accept = nil
 	tm._associate = nil
+	tm._dial_fixed = nil
 	if tm.backgroundWorker != nil {
 		tm.backgroundWorker._ctrlpipe = nil
 		tm.backgroundWorker._start = nil
@@ -272,6 +273,11 @@ func (tm *TransportModule) Close() error {
 			tm.core = nil
 		}
 		tm.coreMutex.Unlock()
+
+		// Nothing is left for the finalizer to do. Without it, tm is collected even if a
+		// field still points into the instance, whose host functions point back to tm: an
+		// object with a finalizer is never collected while it can reach itself.
+		runtime.SetFinalizer(tm, nil)
 	})
 
 	return err

@@ -12,10 +12,7 @@ import (
 )
 
 func init() {
-	err := water.RegisterWATMSharedRelay("watm_associate_v1", newRelay)
-	if err != nil {
-		panic(err)
-	}
+	registerShared("watm_associate_v1", newRelay)
 }
 
 // Relay implements [water.Relay] utilizing Water WATM API v1.
@@ -25,7 +22,7 @@ type Relay struct {
 	ctx      context.Context
 	running  *atomic.Bool
 
-	pending *water.SharedRuntime
+	pending sharedRuntime
 
 	water.UnimplementedRelay // embedded to ensure forward compatibility
 }
@@ -51,10 +48,10 @@ func NewRelayWithContext(ctx context.Context, c *water.Config) (water.Relay, err
 	return newRelay(ctx, c, nil)
 }
 
-func newRelay(ctx context.Context, c *water.Config, shared *water.SharedRuntime) (water.Relay, error) {
+func newRelay(ctx context.Context, c *water.Config, shared sharedRuntime) (water.Relay, error) {
 	r := &Relay{config: c.Clone(), ctx: ctx, running: new(atomic.Bool), pending: shared}
 	if shared != nil {
-		runtime.AddCleanup(r, (*water.SharedRuntime).Release, shared)
+		runtime.AddCleanup(r, sharedRuntime.Release, shared)
 	}
 	return r, nil
 }
@@ -95,12 +92,15 @@ func (r *Relay) ListenAndRelayTo(lnetwork, laddress, rnetwork, raddress string) 
 		r.configMu.Unlock()
 		return fmt.Errorf("water: relaying with nil config is not allowed")
 	}
+	// Close reads the config under this lock, so exactly one side closes lis.
+	if !r.running.Load() {
+		r.configMu.Unlock()
+		_ = lis.Close()
+		return nil
+	}
 	config.NetworkListener = lis
 	r.config = config
 	r.configMu.Unlock()
-	if !r.running.Load() {
-		return lis.Close()
-	}
 	return r.run(config, rnetwork, raddress)
 }
 
@@ -111,7 +111,7 @@ func (r *Relay) run(config *water.Config, network, address string) error {
 	shared := r.takePendingRuntime()
 	if shared == nil {
 		var err error
-		shared, err = water.NewSharedRuntime(r.ctx, config)
+		shared, err = newSharedRuntime(r.ctx, config)
 		if err != nil {
 			return err
 		}
@@ -133,7 +133,7 @@ func (r *Relay) run(config *water.Config, network, address string) error {
 	return nil
 }
 
-func (r *Relay) takePendingRuntime() *water.SharedRuntime {
+func (r *Relay) takePendingRuntime() sharedRuntime {
 	r.configMu.Lock()
 	defer r.configMu.Unlock()
 	shared := r.pending

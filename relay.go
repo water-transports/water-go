@@ -94,20 +94,7 @@ func (*UnimplementedRelay) mustEmbedUnimplementedRelay() {} //nolint:unused
 // This is not a part of WATER API and should not be used by developers
 // wishing to integrate WATER into their applications.
 func RegisterWATMRelay(version string, relay newRelayFunc) error {
-	if _, ok := knownRelayVersions[version]; ok {
-		return ErrRelayAlreadyRegistered
-	}
-	knownRelayVersions[version] = watmFactory[Relay]{legacy: relay}
-	return nil
-}
-
-// RegisterWATMSharedRelay registers a constructor that takes ownership of the shared runtime on success.
-func RegisterWATMSharedRelay(version string, factory func(context.Context, *Config, *SharedRuntime) (Relay, error)) error {
-	if _, ok := knownRelayVersions[version]; ok {
-		return ErrRelayAlreadyRegistered
-	}
-	knownRelayVersions[version] = watmFactory[Relay]{shared: factory}
-	return nil
+	return registerFactory(knownRelayVersions, version, watmFactory[Relay]{legacy: relay}, ErrRelayAlreadyRegistered)
 }
 
 // NewRelay creates a new [Relay] from the given [Config].

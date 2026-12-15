@@ -144,6 +144,23 @@ func (c *Config) RuntimeConfig() *WazeroRuntimeConfigFactory {
 	return c.RuntimeConfigFactory
 }
 
+// runtimeConfigOrDefault is like RuntimeConfig but leaves c unmodified, so
+// connections and constructors sharing c don't race.
+func (c *Config) runtimeConfigOrDefault() *WazeroRuntimeConfigFactory {
+	if c.RuntimeConfigFactory != nil {
+		return c.RuntimeConfigFactory
+	}
+	return (&Config{}).RuntimeConfig()
+}
+
+// moduleConfigCopy returns a copy of ModuleConfig that leaves c unmodified.
+func (c *Config) moduleConfigCopy() *WazeroModuleConfigFactory {
+	if c.ModuleConfigFactory != nil {
+		return c.ModuleConfigFactory.Clone()
+	}
+	return (&Config{}).ModuleConfig()
+}
+
 // Listen creates a new Listener from the config on the specified network and
 // address.
 //

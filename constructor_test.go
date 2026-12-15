@@ -67,12 +67,10 @@ func TestVersionDetectionPreservesCompiledCore(t *testing.T) {
 	if err := constructAndClose(water.NewDialerWithContext)(ctx, cfg); !errors.Is(err, water.ErrDialerVersionNotFound) {
 		t.Errorf("detecting the dialer version returned %v, want %v", err, water.ErrDialerVersionNotFound)
 	}
+	t.Cleanup(func() { _ = core.Close() })
 	if err := core.Instantiate(); err != nil {
 		t.Fatalf("instantiating the previously compiled core: %v", err)
 	}
-	// Register cleanup only after Instantiate succeeds because a failed instantiation
-	// leaves a typed-nil instance that panics on Close.
-	t.Cleanup(func() { _ = core.Close() })
 }
 
 type constructorParentContext struct {

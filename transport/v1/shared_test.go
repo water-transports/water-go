@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/refraction-networking/water"
+	"github.com/refraction-networking/water/internal/socket"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/experimental"
 )
@@ -97,7 +98,7 @@ func TestDialerCleanupsReleaseRuntime(t *testing.T) {
 	for _, mode := range []string{"dial", "fixed"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := &water.Config{TransportModuleBin: sharedPlain}
-			var shared *water.SharedRuntime
+			var shared sharedRuntime
 			if mode == "fixed" {
 				d, err := water.NewFixedDialerWithContext(t.Context(), cfg)
 				if err != nil {
@@ -145,13 +146,32 @@ func TestDialerReusesDetectionCompilation(t *testing.T) {
 	}
 }
 
-func TestSharedWorkerCloseWaitsAfterCancelWriteError(t *testing.T) {
+// newFailedCancelModule returns an initialized module whose cancel write fails.
+func newFailedCancelModule(t *testing.T, ctx context.Context) *TransportModule {
+	t.Helper()
 	cfg := &water.Config{TransportModuleBin: sharedPlain}
-	shared, err := water.NewSharedRuntime(t.Context(), cfg)
+	shared, err := newSharedRuntime(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer shared.Release()
+	t.Cleanup(shared.Release)
+	core, err := shared.NewCore(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = core.Close() })
+	tm := UpgradeCore(core)
+	if err := tm.linkNetworkInterface(nil, nil, shared); err != nil {
+		t.Fatal(err)
+	}
+	if err := tm.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	tm.backgroundWorker.controlPipe = &CtrlPipe{Conn: failedCancelConn{}}
+	return tm
+}
+
+func TestSharedWorkerCloseWaitsAfterCancelWriteError(t *testing.T) {
 	var tm *TransportModule
 	ctx := experimental.WithCloseNotifier(t.Context(), experimental.CloseNotifyFunc(func(context.Context, uint32) {
 		select {
@@ -160,26 +180,78 @@ func TestSharedWorkerCloseWaitsAfterCancelWriteError(t *testing.T) {
 			t.Error("instance closed before the worker exited")
 		}
 	}))
-	core, err := shared.NewCore(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = core.Close() })
-	tm = UpgradeCore(core)
-	if err := tm.linkNetworkInterface(nil, nil, shared); err != nil {
-		t.Fatal(err)
-	}
-	if err := tm.Initialize(); err != nil {
-		t.Fatal(err)
-	}
-	tm.backgroundWorker.controlPipe = &CtrlPipe{Conn: failedCancelConn{}}
-	workerCtx := core.Context()
+	tm = newFailedCancelModule(t, ctx)
+	workerCtx := tm.Core().Context()
 	go func() {
 		<-workerCtx.Done()
 		close(tm.backgroundWorker.exited)
 	}()
 	if err := tm.Close(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Close returned %v, want closed control pipe error", err)
+	}
+}
+
+func TestSharedWorkerCloseClosesConnsAfterCancelWriteError(t *testing.T) {
+	tm := newFailedCancelModule(t, t.Context())
+
+	// The worker exits only once its pushed connection is closed, like one
+	// blocked reading that socket.
+	local, peer, err := socket.TCPConnPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if _, err := tm.PushConn(local); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = peer.Read(make([]byte, 1))
+		close(tm.backgroundWorker.exited)
+	}()
+
+	closed := make(chan struct{})
+	go func() {
+		_ = tm.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for a worker blocked on a pushed connection")
+	}
+}
+
+func TestConstructorsLeaveConfigUnmodified(t *testing.T) {
+	constructors := map[string]func(context.Context, *water.Config) (any, error){
+		"dialer":       func(ctx context.Context, c *water.Config) (any, error) { return NewDialerWithContext(ctx, c) },
+		"fixed dialer": func(ctx context.Context, c *water.Config) (any, error) { return NewFixedDialerWithContext(ctx, c) },
+		"listener": func(ctx context.Context, c *water.Config) (any, error) {
+			c.NetworkListener = unusedListener{}
+			return NewListenerWithContext(ctx, c)
+		},
+		"detected dialer": func(ctx context.Context, c *water.Config) (any, error) { return water.NewDialerWithContext(ctx, c) },
+		"detected fixed dialer": func(ctx context.Context, c *water.Config) (any, error) {
+			return water.NewFixedDialerWithContext(ctx, c)
+		},
+		"detected listener": func(ctx context.Context, c *water.Config) (any, error) {
+			c.NetworkListener = unusedListener{}
+			return water.NewListenerWithContext(ctx, c)
+		},
+	}
+	for name, construct := range constructors {
+		t.Run(name, func(t *testing.T) {
+			cfg := &water.Config{TransportModuleBin: sharedPlain}
+			transport, err := construct(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l, ok := transport.(water.Listener); ok {
+				t.Cleanup(func() { _ = l.Close() })
+			}
+			if cfg.RuntimeConfigFactory != nil || cfg.ModuleConfigFactory != nil {
+				t.Fatal("constructor modified the caller's config")
+			}
+		})
 	}
 }
 
@@ -348,7 +420,7 @@ func TestDialContextsAndOwnerLifetime(t *testing.T) {
 	checkTransfer(t, secondPeer, second)
 }
 
-func waitForRelease(t *testing.T, shared *water.SharedRuntime, cfg *water.Config) {
+func waitForRelease(t *testing.T, shared sharedRuntime, cfg *water.Config) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -449,7 +521,7 @@ func TestOwnerStaysAliveDuringCoreAcquisition(t *testing.T) {
 			ctx := &loadingCoreContext{Context: base, loading: make(chan struct{}), resume: make(chan struct{})}
 			defer close(ctx.resume)
 			done := make(chan error, 1)
-			shared := func() *water.SharedRuntime {
+			shared := func() sharedRuntime {
 				if fixed {
 					d, err := NewFixedDialerWithContext(t.Context(), cfg)
 					if err != nil {

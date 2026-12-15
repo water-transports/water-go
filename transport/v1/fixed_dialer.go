@@ -9,33 +9,30 @@ import (
 )
 
 func init() {
-	err := water.RegisterWATMSharedFixedDialer("watm_dial_fixed_v1", newFixedDialer)
-	if err != nil {
-		panic(err)
-	}
+	registerShared("watm_dial_fixed_v1", newFixedDialer)
 }
 
 // FixedDialer implements [water.FixedDialer] using WATM API v1.
 type FixedDialer struct {
 	config *water.Config
 	ctx    context.Context
-	shared *water.SharedRuntime
+	shared sharedRuntime
 
 	water.UnimplementedFixedDialer // embedded to ensure forward compatibility
 }
 
 // NewFixedDialerWithContext creates a fixed dialer with ctx as its default dial context.
 func NewFixedDialerWithContext(ctx context.Context, c *water.Config) (water.FixedDialer, error) {
-	shared, err := water.NewSharedRuntime(ctx, c)
+	shared, err := newSharedRuntime(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	return newFixedDialer(ctx, c, shared)
 }
 
-func newFixedDialer(ctx context.Context, c *water.Config, shared *water.SharedRuntime) (water.FixedDialer, error) {
+func newFixedDialer(ctx context.Context, c *water.Config, shared sharedRuntime) (water.FixedDialer, error) {
 	f := &FixedDialer{config: c.Clone(), ctx: ctx, shared: shared}
-	runtime.AddCleanup(f, (*water.SharedRuntime).Release, shared)
+	runtime.AddCleanup(f, sharedRuntime.Release, shared)
 	return f, nil
 }
 

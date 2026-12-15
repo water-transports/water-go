@@ -229,21 +229,7 @@ func (tm *TransportModule) Cancel(timeout time.Duration) error {
 
 // Clean up the Transport Module by closing all connections pushed into the Transport Module.
 func (tm *TransportModule) Cleanup() {
-	// clean up pushed files
-	var keyList []int32
-	tm.managedConnsMutex.Lock()
-	for k, v := range tm.managedConns {
-		if v != nil {
-			if err := v.Close(); err != nil {
-				log.LErrorf(tm.Core().Logger(), "water: closing pushed connection failed: %v", err)
-			}
-		}
-		keyList = append(keyList, k)
-	}
-	for _, k := range keyList {
-		delete(tm.managedConns, k)
-	}
-	tm.managedConnsMutex.Unlock()
+	tm.closeManagedConns()
 
 	// clean up deferred functions
 	tm.deferredFuncs = nil
@@ -259,6 +245,23 @@ func (tm *TransportModule) Cleanup() {
 	}
 }
 
+func (tm *TransportModule) closeManagedConns() {
+	var keyList []int32
+	tm.managedConnsMutex.Lock()
+	for k, v := range tm.managedConns {
+		if v != nil {
+			if err := v.Close(); err != nil {
+				log.LErrorf(tm.Core().Logger(), "water: closing pushed connection failed: %v", err)
+			}
+		}
+		keyList = append(keyList, k)
+	}
+	for _, k := range keyList {
+		delete(tm.managedConns, k)
+	}
+	tm.managedConnsMutex.Unlock()
+}
+
 func (tm *TransportModule) Close() error {
 	var err error
 
@@ -270,6 +273,8 @@ func (tm *TransportModule) Close() error {
 			_ = tm.backgroundWorker.controlPipe.Close()
 			if err != nil {
 				tm.core.ContextCancel()
+				// Context cancellation cannot interrupt a blocking socket read.
+				tm.closeManagedConns()
 				_ = tm.WaitWorker()
 			}
 			tm.backgroundWorker.controlPipe = nil
@@ -645,7 +650,7 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 	return tm.linkNetworkInterface(dialer, listener, nil)
 }
 
-func (tm *TransportModule) linkNetworkInterface(dialer *networkDialer, listener net.Listener, shared *water.SharedRuntime) error {
+func (tm *TransportModule) linkNetworkInterface(dialer *networkDialer, listener net.Listener, shared sharedRuntime) error {
 	var waterDial func(
 		networkIovs, networkIovsLen int32,
 		addressIovs, addressIovsLen int32,

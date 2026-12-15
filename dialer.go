@@ -71,20 +71,7 @@ func (*UnimplementedDialer) mustEmbedUnimplementedDialer() {} //nolint:unused
 // This is not a part of WATER API and should not be used by developers
 // wishing to integrate WATER into their applications.
 func RegisterWATMDialer(version string, dialer newDialerFunc) error {
-	if _, ok := knownDialerVersions[version]; ok {
-		return ErrDialerAlreadyRegistered
-	}
-	knownDialerVersions[version] = watmFactory[Dialer]{legacy: dialer}
-	return nil
-}
-
-// RegisterWATMSharedDialer registers a constructor that takes ownership of the shared runtime on success.
-func RegisterWATMSharedDialer(version string, factory func(context.Context, *Config, *SharedRuntime) (Dialer, error)) error {
-	if _, ok := knownDialerVersions[version]; ok {
-		return ErrDialerAlreadyRegistered
-	}
-	knownDialerVersions[version] = watmFactory[Dialer]{shared: factory}
-	return nil
+	return registerFactory(knownDialerVersions, version, watmFactory[Dialer]{legacy: dialer}, ErrDialerAlreadyRegistered)
 }
 
 // NewDialer creates a new [Dialer] from the given [Config].
@@ -166,20 +153,7 @@ func (*UnimplementedFixedDialer) DialFixedContext(_ context.Context) (Conn, erro
 func (*UnimplementedFixedDialer) mustEmbedUnimplementedFixedDialer() {} //nolint:unused
 
 func RegisterWATMFixedDialer(name string, dialer newFixedDialerFunc) error {
-	if _, ok := knownFixedDialerVersions[name]; ok {
-		return ErrFixedDialerAlreadyRegistered
-	}
-	knownFixedDialerVersions[name] = watmFactory[FixedDialer]{legacy: dialer}
-	return nil
-}
-
-// RegisterWATMSharedFixedDialer registers a constructor that takes ownership of the shared runtime on success.
-func RegisterWATMSharedFixedDialer(version string, factory func(context.Context, *Config, *SharedRuntime) (FixedDialer, error)) error {
-	if _, ok := knownFixedDialerVersions[version]; ok {
-		return ErrFixedDialerAlreadyRegistered
-	}
-	knownFixedDialerVersions[version] = watmFactory[FixedDialer]{shared: factory}
-	return nil
+	return registerFactory(knownFixedDialerVersions, name, watmFactory[FixedDialer]{legacy: dialer}, ErrFixedDialerAlreadyRegistered)
 }
 
 // NewFixedDialerWithContext detects the WebAssembly module version. It passes

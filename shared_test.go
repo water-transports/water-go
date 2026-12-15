@@ -7,20 +7,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/refraction-networking/water/internal/shared"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/experimental"
 )
 
 var emptyWASM = []byte("\x00asm\x01\x00\x00\x00")
 
-func newTestSharedRuntime(t *testing.T) (*SharedRuntime, *Config) {
+func newTestSharedRuntime(t *testing.T) (*sharedRuntime, *Config) {
 	t.Helper()
 	cache := wazero.NewCompilationCache()
 	t.Cleanup(func() { _ = cache.Close(t.Context()) })
 	config := &Config{TransportModuleBin: emptyWASM}
 	config.RuntimeConfig().Interpreter()
 	config.RuntimeConfig().SetCompilationCache(cache)
-	shared, err := NewSharedRuntime(t.Context(), config)
+	shared, err := compileSharedRuntime(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func newTestSharedRuntime(t *testing.T) (*SharedRuntime, *Config) {
 	return shared, config
 }
 
-func acquireTestCore(t *testing.T, shared *SharedRuntime, config *Config) Core {
+func acquireTestCore(t *testing.T, shared *sharedRuntime, config *Config) Core {
 	t.Helper()
 	c, err := shared.NewCore(t.Context(), config)
 	if err != nil {
@@ -144,7 +145,7 @@ func TestSharedRuntimeRoutesHooksByInstance(t *testing.T) {
 		"\x01\x05\x01\x60\x00\x01\x7f" +
 		"\x02\x14\x01\x03env\x0cwater_accept\x00\x00" +
 		"\x03\x02\x01\x00\x07\x08\x01\x04call\x00\x01\x0a\x06\x01\x04\x00\x10\x00\x0b")}
-	shared, err := NewSharedRuntime(ctx, config)
+	shared, err := compileSharedRuntime(ctx, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestSharedRuntimeIsolatesCoreContexts(t *testing.T) {
 		"\x07\x08\x01\x04call\x00\x00\x0a\x04\x01\x02\x00\x0b")}
 	constructorCtx, cancelConstructor := context.WithCancel(ctx)
 	defer cancelConstructor()
-	shared, err := NewSharedRuntime(constructorCtx, config)
+	shared, err := compileSharedRuntime(constructorCtx, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +213,7 @@ func TestSharedRuntimeReleaseKeepsModuleCached(t *testing.T) {
 	config := &Config{TransportModuleBin: emptyWASM}
 	config.RuntimeConfig().Interpreter()
 	config.RuntimeConfig().SetCompilationCache(cache)
-	shared, err := NewSharedRuntime(t.Context(), config)
+	shared, err := compileSharedRuntime(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,5 +223,56 @@ func TestSharedRuntimeReleaseKeepsModuleCached(t *testing.T) {
 	t.Cleanup(func() { _ = rt.Close(t.Context()) })
 	if _, err := rt.InstantiateModule(t.Context(), shared.module, wazero.NewModuleConfig()); err != nil {
 		t.Fatalf("compiled module evicted from the cache by Release: %v", err)
+	}
+}
+
+func TestRegisterSharedChecksFactory(t *testing.T) {
+	var dialer shared.Factory[Config, Core, Dialer] = func(context.Context, *Config, shared.Runtime[Config, Core]) (Dialer, error) {
+		return nil, nil
+	}
+	if err := shared.Register("test_register_shared", dialer); err != nil {
+		t.Fatalf("Register returned %v", err)
+	}
+	t.Cleanup(func() { delete(knownDialerVersions, "test_register_shared") })
+	if err := shared.Register("test_register_shared", dialer); !errors.Is(err, ErrDialerAlreadyRegistered) {
+		t.Fatalf("second Register returned %v, want %v", err, ErrDialerAlreadyRegistered)
+	}
+
+	var unsupported shared.Factory[Config, Core, Conn] = func(context.Context, *Config, shared.Runtime[Config, Core]) (Conn, error) {
+		return nil, nil
+	}
+	if err := shared.Register("test_register_unsupported", unsupported); err == nil {
+		t.Fatal("Register accepted a factory for an unsupported transport type")
+	}
+}
+
+func TestSharedCoreInstantiateLeavesModuleConfigUnmodified(t *testing.T) {
+	shared, config := newTestSharedRuntime(t)
+	config.TransportModuleConfig = TransportModuleConfigFromBytes([]byte("{}"))
+	before := config.ModuleConfig().GetFSConfig()
+	c := acquireTestCore(t, shared, config)
+	if err := c.Instantiate(); err != nil {
+		t.Fatal(err)
+	}
+	if config.ModuleConfig().GetFSConfig() != before {
+		t.Fatal("instantiating a shared core changed the config other cores share")
+	}
+}
+
+func TestCoreInstantiateLeavesConfigUnmodified(t *testing.T) {
+	config := &Config{
+		TransportModuleBin:    emptyWASM,
+		TransportModuleConfig: TransportModuleConfigFromBytes([]byte("{}")),
+	}
+	c, err := NewCoreWithContext(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if err := c.Instantiate(); err != nil {
+		t.Fatal(err)
+	}
+	if config.RuntimeConfigFactory != nil || config.ModuleConfigFactory != nil {
+		t.Fatal("creating and instantiating a core filled in the caller's config")
 	}
 }

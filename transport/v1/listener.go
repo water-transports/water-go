@@ -10,10 +10,7 @@ import (
 )
 
 func init() {
-	err := water.RegisterWATMSharedListener("watm_accept_v1", newListener)
-	if err != nil {
-		panic(err)
-	}
+	registerShared("watm_accept_v1", newListener)
 }
 
 // Listener implements [water.Listener] utilizing Water WATM API v1.
@@ -21,7 +18,7 @@ type Listener struct {
 	config *water.Config
 	closed atomic.Bool
 	ctx    context.Context
-	shared *water.SharedRuntime
+	shared sharedRuntime
 
 	water.UnimplementedListener // embedded to ensure forward compatibility
 }
@@ -42,14 +39,14 @@ func NewListener(c *water.Config) (water.Listener, error) {
 // Call [water.WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to
 // disable this behavior.
 func NewListenerWithContext(ctx context.Context, c *water.Config) (water.Listener, error) {
-	shared, err := water.NewSharedRuntime(ctx, c)
+	shared, err := newSharedRuntime(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	return newListener(ctx, c, shared)
 }
 
-func newListener(ctx context.Context, c *water.Config, shared *water.SharedRuntime) (water.Listener, error) {
+func newListener(ctx context.Context, c *water.Config, shared sharedRuntime) (water.Listener, error) {
 	return &Listener{
 		config: c.Clone(),
 		ctx:    ctx,

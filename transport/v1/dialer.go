@@ -9,17 +9,14 @@ import (
 )
 
 func init() {
-	err := water.RegisterWATMSharedDialer("watm_dial_v1", newDialer)
-	if err != nil {
-		panic(err)
-	}
+	registerShared("watm_dial_v1", newDialer)
 }
 
 // Dialer implements [water.Dialer] utilizing Water WATM API v1.
 type Dialer struct {
 	config *water.Config
 	ctx    context.Context
-	shared *water.SharedRuntime
+	shared sharedRuntime
 
 	water.UnimplementedDialer // embedded to ensure forward compatibility
 }
@@ -36,16 +33,16 @@ func NewDialer(c *water.Config) (water.Dialer, error) {
 //
 // The context is used as the default context for call to [Dialer.Dial].
 func NewDialerWithContext(ctx context.Context, c *water.Config) (water.Dialer, error) {
-	shared, err := water.NewSharedRuntime(ctx, c)
+	shared, err := newSharedRuntime(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	return newDialer(ctx, c, shared)
 }
 
-func newDialer(ctx context.Context, c *water.Config, shared *water.SharedRuntime) (water.Dialer, error) {
+func newDialer(ctx context.Context, c *water.Config, shared sharedRuntime) (water.Dialer, error) {
 	d := &Dialer{config: c.Clone(), ctx: ctx, shared: shared}
-	runtime.AddCleanup(d, (*water.SharedRuntime).Release, shared)
+	runtime.AddCleanup(d, sharedRuntime.Release, shared)
 	return d, nil
 }
 

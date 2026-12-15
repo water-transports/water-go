@@ -66,20 +66,7 @@ func (*UnimplementedListener) mustEmbedUnimplementedListener() {} //nolint:unuse
 // This is not a part of WATER API and should not be used by developers
 // wishing to integrate WATER into their applications.
 func RegisterWATMListener(version string, listener newListenerFunc) error {
-	if _, ok := knownListenerVersions[version]; ok {
-		return ErrListenerAlreadyRegistered
-	}
-	knownListenerVersions[version] = watmFactory[Listener]{legacy: listener}
-	return nil
-}
-
-// RegisterWATMSharedListener registers a constructor that takes ownership of the shared runtime on success.
-func RegisterWATMSharedListener(version string, factory func(context.Context, *Config, *SharedRuntime) (Listener, error)) error {
-	if _, ok := knownListenerVersions[version]; ok {
-		return ErrListenerAlreadyRegistered
-	}
-	knownListenerVersions[version] = watmFactory[Listener]{shared: factory}
-	return nil
+	return registerFactory(knownListenerVersions, version, watmFactory[Listener]{legacy: listener}, ErrListenerAlreadyRegistered)
 }
 
 // NewListener creates a new [Listener] from the given [Config].

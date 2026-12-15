@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -470,4 +471,22 @@ func BenchmarkDialerOutboundReverse(b *testing.B) {
 	if err = tcpLis.Close(); err != nil {
 		b.Fatal(err)
 	}
+}
+
+// Run with -race: first dials must not lazily initialize a config they share.
+func TestDetectedDialerConcurrentFirstDials(t *testing.T) {
+	config := &water.Config{TransportModuleBin: wasmPlain}
+	dialer, err := water.NewDialerWithContext(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if _, err := dialer.DialContext(context.Background(), "tcp", "256.267.278.289:2023"); err == nil {
+				t.Error("dialing an invalid address succeeded")
+			}
+		})
+	}
+	wg.Wait()
 }

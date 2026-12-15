@@ -83,7 +83,7 @@ type Core interface {
 	// is undefined.
 	//
 	// This function can be called ONLY BEFORE calling Instantiate().
-	// It returns an error on cores created by [SharedRuntime.NewCore].
+	// It returns an error on a core whose runtime is shared between connections.
 	ImportFunction(module, name string, f any) error
 
 	// InsertConn inserts a net.Conn into the WebAssembly Transport
@@ -174,7 +174,7 @@ type core struct {
 	importModules map[string]wazero.HostModuleBuilder
 
 	closeOnce sync.Once
-	shared    *SharedRuntime
+	shared    *sharedRuntime
 	hosts     hostFuncs
 }
 
@@ -208,7 +208,7 @@ func NewCoreWithContext(ctx context.Context, config *Config) (Core, error) {
 		importModules: make(map[string]wazero.HostModuleBuilder),
 	}
 
-	c.runtime = wazero.NewRuntimeWithConfig(ctx, config.RuntimeConfig().GetConfig())
+	c.runtime = wazero.NewRuntimeWithConfig(ctx, config.runtimeConfigOrDefault().GetConfig())
 
 	if c.module, err = c.runtime.CompileModule(ctx, wasm); err != nil {
 		_ = c.runtime.Close(ctx)
@@ -228,7 +228,7 @@ func NewCoreWithContext(ctx context.Context, config *Config) (Core, error) {
 
 func compileWATM(ctx context.Context, config *Config) (wazero.Runtime, wazero.CompiledModule, error) {
 	wasm := config.WATMBinOrPanic()
-	rt := wazero.NewRuntimeWithConfig(ctx, config.RuntimeConfig().GetConfig())
+	rt := wazero.NewRuntimeWithConfig(ctx, config.runtimeConfigOrDefault().GetConfig())
 	module, err := rt.CompileModule(ctx, wasm)
 	if err != nil {
 		_ = rt.Close(ctx)
@@ -417,15 +417,9 @@ func (c *core) Instantiate() (err error) {
 		}
 	}
 
-	config := c.config
-	if c.shared != nil {
-		local := *config
-		local.ModuleConfigFactory = config.ModuleConfigFactory.Clone()
-		config = &local
-	}
+	mc := c.config.moduleConfigCopy()
 	// If TransportModuleConfig is set, we pass the config to the runtime.
 	if c.config.TransportModuleConfig != nil {
-		mc := config.ModuleConfig()
 		fsCfg := mc.GetFSConfig()
 		if fsCfg == nil {
 			fsCfg = wazero.NewFSConfig()
@@ -447,7 +441,7 @@ func (c *core) Instantiate() (err error) {
 		log.LWarnf(c.config.Logger(), "water: TransportModuleConfig is not set, skipping...")
 	}
 
-	moduleConfig := config.ModuleConfig().GetConfig()
+	moduleConfig := mc.GetConfig()
 	if c.shared != nil {
 		// Anonymous guests can coexist in the same store.
 		moduleConfig = moduleConfig.WithName("")

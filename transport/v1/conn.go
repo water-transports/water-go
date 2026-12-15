@@ -38,7 +38,7 @@ type Conn struct {
 }
 
 // dialFixed connects to a network address specified bv the WATM.
-func dialFixed(core water.Core, shared *water.SharedRuntime) (c water.Conn, err error) {
+func dialFixed(core water.Core, shared sharedRuntime) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -88,7 +88,7 @@ func dialFixed(core water.Core, shared *water.SharedRuntime) (c water.Conn, err 
 }
 
 // dial dials the network address specified using the WATM.
-func dial(core water.Core, shared *water.SharedRuntime, network, address string) (c water.Conn, err error) {
+func dial(core water.Core, shared sharedRuntime, network, address string) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -145,7 +145,7 @@ func dial(core water.Core, shared *water.SharedRuntime, network, address string)
 
 // accept accepts the network connection using through the WASM module
 // while using the net.Listener specified in core.config.
-func accept(core water.Core, shared *water.SharedRuntime) (c water.Conn, err error) {
+func accept(core water.Core, shared sharedRuntime) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,
@@ -191,7 +191,7 @@ func accept(core water.Core, shared *water.SharedRuntime) (c water.Conn, err err
 	return conn, nil
 }
 
-func relay(core water.Core, shared *water.SharedRuntime, network, address string) (c water.Conn, err error) {
+func relay(core water.Core, shared sharedRuntime, network, address string) (c water.Conn, err error) {
 	tm := UpgradeCore(core)
 	conn := &Conn{
 		tm: tm,

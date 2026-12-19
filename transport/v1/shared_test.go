@@ -149,6 +149,13 @@ func TestDialerReusesDetectionCompilation(t *testing.T) {
 // newFailedCancelModule returns an initialized module whose cancel write fails.
 func newFailedCancelModule(t *testing.T, ctx context.Context) *TransportModule {
 	t.Helper()
+	tm := newInitializedModule(t, ctx)
+	tm.backgroundWorker.controlPipe = &CtrlPipe{Conn: failedCancelConn{}}
+	return tm
+}
+
+func newInitializedModule(t *testing.T, ctx context.Context) *TransportModule {
+	t.Helper()
 	cfg := &water.Config{TransportModuleBin: sharedPlain}
 	shared, err := newSharedRuntime(t.Context(), cfg)
 	if err != nil {
@@ -167,7 +174,6 @@ func newFailedCancelModule(t *testing.T, ctx context.Context) *TransportModule {
 	if err := tm.Initialize(); err != nil {
 		t.Fatal(err)
 	}
-	tm.backgroundWorker.controlPipe = &CtrlPipe{Conn: failedCancelConn{}}
 	return tm
 }
 

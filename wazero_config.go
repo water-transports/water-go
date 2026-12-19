@@ -207,6 +207,10 @@ func (wrcf *WazeroRuntimeConfigFactory) Compiler() {
 // It closes the module when the context is done and prevents any further calls
 // to the module, including all exported functions.
 //
+// For a Dialer or FixedDialer, this is the context it dials with, which only matters
+// until the Conn is returned. After that, it allows closing the Conn to end a WATM
+// that does not exit by itself.
+//
 // By default it is set to true.
 func (wrcf *WazeroRuntimeConfigFactory) SetCloseOnContextDone(close bool) {
 	wrcf.runtimeConfig = wrcf.runtimeConfig.WithCloseOnContextDone(close)

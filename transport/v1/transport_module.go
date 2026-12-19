@@ -105,6 +105,10 @@ type TransportModule struct {
 	closeOnce sync.Once
 }
 
+// workerTimeout is how long a worker has to exit by itself when the Transport Module is closed. It
+// is this long because the worker may still be sending, to a peer that reads slowly.
+const workerTimeout = 5 * time.Minute
+
 // UpgradeCore upgrades a water.Core to a v0 TransportModule.
 func UpgradeCore(core water.Core) *TransportModule {
 	watm := &TransportModule{
@@ -175,8 +179,9 @@ func (tm *TransportModule) Associate() error {
 // to block until the worker thread exits.
 //
 // If a timeout is set, this function will cancel the underlying
-// context to terminate the WebAssembly execution if the worker
-// does not exit before the timeout.
+// context to terminate the WebAssembly execution and shut down the
+// connections pushed into the Transport Module if the worker does
+// not exit before the timeout.
 func (tm *TransportModule) Cancel(timeout time.Duration) error {
 	if tm.backgroundWorker == nil {
 		return fmt.Errorf("water: Transport Module is not initialized")
@@ -205,7 +210,7 @@ func (tm *TransportModule) Cancel(timeout time.Duration) error {
 	if timeout > 0 { // if timeout is set, we set the context to expire after the timeout
 		select {
 		case <-time.After(timeout):
-			tm.core.ContextCancel() // if not exited before timeout, cancel the context to terminate the WebAssembly execution
+			tm.stopWorker()
 		case <-tm.backgroundWorker.exited:
 			if err := tm.ExitedWith(); err != nil {
 				return fmt.Errorf("water: worker thread returned error: %w", err)
@@ -225,6 +230,34 @@ func (tm *TransportModule) Cancel(timeout time.Duration) error {
 	tm.backgroundWorker.controlPipe = nil
 
 	return nil
+}
+
+// stopWorker ends a worker that does not react to the control pipe and waits for it to exit. This
+// may take forever if the worker is in a host function that waits for something else than a
+// connection that was pushed into the Transport Module.
+func (tm *TransportModule) stopWorker() {
+	// This ends WebAssembly code, unless CloseOnContextDone is disabled.
+	tm.core.ContextCancel()
+
+	// It does not end a host function that waits for a connection, like poll_oneoff. Shutting the
+	// connection down does. Closing it does not on Linux and macOS, and if it comes too early, the
+	// host function can miss the shutdown. So only close it if it is still needed, which may be
+	// the case on Windows.
+	tm.managedConnsMutex.RLock()
+	for _, conn := range tm.managedConns {
+		if conn, ok := conn.(*net.TCPConn); ok {
+			_ = conn.CloseRead()
+			_ = conn.CloseWrite()
+		}
+	}
+	tm.managedConnsMutex.RUnlock()
+
+	select {
+	case <-tm.backgroundWorker.exited:
+	case <-time.After(time.Second):
+		tm.closeManagedConns()
+		<-tm.backgroundWorker.exited
+	}
 }
 
 // Clean up the Transport Module by closing all connections pushed into the Transport Module.
@@ -268,15 +301,12 @@ func (tm *TransportModule) Close() error {
 
 	tm.closeOnce.Do(func() {
 		tm.DeferAll()
-		err = tm.Cancel(0) // may wait forever
+		err = tm.Cancel(workerTimeout)
 		if tm.backgroundWorker != nil && tm.backgroundWorker.controlPipe != nil {
 			// A failed cancel write can leave the worker running.
 			_ = tm.backgroundWorker.controlPipe.Close()
 			if err != nil {
-				tm.core.ContextCancel()
-				// Context cancellation cannot interrupt a blocking socket read.
-				tm.closeManagedConns()
-				_ = tm.WaitWorker()
+				tm.stopWorker()
 			}
 			tm.backgroundWorker.controlPipe = nil
 		}

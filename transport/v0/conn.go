@@ -31,8 +31,7 @@ type Conn struct {
 	tm      *TransportModule
 	tmMutex sync.Mutex
 
-	closeOnce sync.Once
-	closed    atomic.Bool
+	closed atomic.Bool
 
 	water.UnimplementedConn // embedded to ensure forward compatibility
 }
@@ -195,7 +194,7 @@ func (c *Conn) closeOnWorkerError() {
 
 	err := <-tm.WorkerErrored()
 	log.LDebugf(core.Logger(), "water: WATMv0: worker thread returned: %v", err)
-	c.Close()
+	_ = c.closeTransportModule()
 }
 
 // Read implements the net.Conn interface.
@@ -235,21 +234,67 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 //
 // It will close both the network connection AND the WASM module, then
 // the user-facing net.Conn will be closed.
+//
+// If the WATM does not exit within about 5 seconds, for example because it is still
+// sending, Close returns and gives it up to 5 minutes to finish in the background.
 func (c *Conn) Close() (err error) {
 	if !c.closed.CompareAndSwap(false, true) {
 		err = errors.New("water: already closed")
 		return err
 	}
 
-	c.closeOnce.Do(func() {
-		c.tmMutex.Lock()
-		if c.tm != nil {
-			err = c.tm.Close()
-			c.tm = nil
-		}
-		c.tmMutex.Unlock()
-	})
+	var tmErr error
+	closed := make(chan struct{})
+	go func() {
+		tmErr = c.closeTransportModule()
+		close(closed)
+	}()
+	if c.callerConn != nil {
+		defer c.callerConn.Close()
 
+		// A worker that waits for the caller to read does not notice that it has to exit. And
+		// closing the caller's end with unread data resets it, which loses what is still to be sent.
+		go func() { _, _ = io.Copy(io.Discard, c.callerConn) }()
+	}
+
+	// Usually, the worker exits at once.
+	select {
+	case <-closed:
+		return tmErr
+	case <-time.After(callerCloseDelay):
+	}
+
+	// It may have more and more for the caller. Closing the caller's end stops that.
+	if c.callerConn != nil {
+		_ = c.callerConn.Close()
+	}
+
+	// It may also still be sending what the caller wrote, to a peer that reads slowly.
+	select {
+	case <-closed:
+	case <-time.After(closeTimeout):
+	}
+	return nil
+}
+
+const (
+	// callerCloseDelay is how long Close waits for the worker before it closes the caller's end.
+	callerCloseDelay = 100 * time.Millisecond
+
+	// closeTimeout is how long Close waits for the worker after that.
+	closeTimeout = 5 * time.Second
+)
+
+// closeTransportModule closes everything but the caller's end of the Conn, from which the caller
+// may still have to read what the WATM received.
+func (c *Conn) closeTransportModule() (err error) {
+	c.tmMutex.Lock()
+	defer c.tmMutex.Unlock()
+
+	if c.tm != nil {
+		err = c.tm.Close()
+		c.tm = nil
+	}
 	return err
 }
 

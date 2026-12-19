@@ -27,6 +27,10 @@ type Dialer interface {
 
 	// DialContext dials the remote network address with the given context
 	// and returns a superset of net.Conn.
+	//
+	// The context only limits how long dialing may take. Once a Conn is
+	// returned, it is not affected if the context is canceled or reaches
+	// its deadline, and has to be closed.
 	DialContext(ctx context.Context, network, address string) (Conn, error)
 
 	mustEmbedUnimplementedDialer()
@@ -90,15 +94,8 @@ func NewDialer(c *Config) (Dialer, error) {
 // It automatically detects the version of the WebAssembly Transport
 // Module specified in the config.
 //
-// The context is passed to the registered constructor and used for calls into
-// the WebAssembly module.
-// If the context is canceled or reaches its deadline, any current and future
-// function call will return with an error.
-// Call [WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to disable
-// this behavior.
-//
 // The context SHOULD be used as the default context for call to [Dialer.Dial]
-// by the dialer implementation.
+// by the dialer implementation. It does not affect a Conn once it is returned.
 func NewDialerWithContext(ctx context.Context, c *Config) (Dialer, error) {
 	return newVersionedTransport(ctx, c, knownDialerVersions, ErrDialerVersionNotFound)
 }
@@ -118,6 +115,10 @@ type FixedDialer interface {
 
 	// DialFixedContext dials a remote network address provided by the WATM
 	// with the given context and returns a superset of net.Conn.
+	//
+	// The context only limits how long dialing may take. Once a Conn is
+	// returned, it is not affected if the context is canceled or reaches
+	// its deadline, and has to be closed.
 	DialFixedContext(ctx context.Context) (Conn, error)
 
 	mustEmbedUnimplementedFixedDialer()
@@ -156,9 +157,12 @@ func RegisterWATMFixedDialer(name string, dialer newFixedDialerFunc) error {
 	return registerFactory(knownFixedDialerVersions, name, watmFactory[FixedDialer]{legacy: dialer}, ErrFixedDialerAlreadyRegistered)
 }
 
-// NewFixedDialerWithContext detects the WebAssembly module version. It passes
-// the context to the registered fixed-dialer constructor, which uses it for calls
-// into the module.
+// NewFixedDialerWithContext detects the WebAssembly module version and calls the
+// registered fixed-dialer constructor.
+//
+// The context SHOULD be used as the default context for call to
+// [FixedDialer.DialFixed] by the fixed-dialer implementation. It does not affect
+// a Conn once it is returned.
 func NewFixedDialerWithContext(ctx context.Context, cfg *Config) (FixedDialer, error) {
 	return newVersionedTransport(ctx, cfg, knownFixedDialerVersions, ErrFixedDialerVersionNotFound)
 }

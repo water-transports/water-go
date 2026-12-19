@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/refraction-networking/water"
 	"github.com/refraction-networking/water/internal/log"
@@ -100,6 +101,10 @@ type TransportModule struct {
 	closeOnce sync.Once
 }
 
+// workerTimeout is how long a worker has to exit by itself when the Transport Module is closed. It
+// is this long because the worker may still be sending, to a peer that reads slowly.
+const workerTimeout = 5 * time.Minute
+
 // UpgradeCore upgrades a water.Core to a v0 TransportModule.
 func UpgradeCore(core water.Core) *TransportModule {
 	wasm := &TransportModule{
@@ -178,6 +183,10 @@ func (tm *TransportModule) Associate() error {
 // Cancel cancels the worker thread if it is running and returns
 // the error returned by the worker thread. This call is designed
 // to block until the worker thread exits.
+//
+// If the worker does not exit within 5 minutes, this function will
+// cancel the underlying context to terminate the WebAssembly execution
+// and shut down the connections pushed into the Transport Module.
 func (tm *TransportModule) Cancel() error {
 	if tm.backgroundWorker == nil {
 		return fmt.Errorf("water: Transport Module is not initialized")
@@ -203,7 +212,13 @@ func (tm *TransportModule) Cancel() error {
 	}
 
 	// wait for the worker thread to exit
-	if err := <-tm.backgroundWorker.chanWorkerErr; err != nil {
+	var err error
+	select {
+	case err = <-tm.backgroundWorker.chanWorkerErr:
+	case <-time.After(workerTimeout):
+		err = tm.stopWorker()
+	}
+	if err != nil {
 		return fmt.Errorf("water: worker thread returned error: %w", err)
 	}
 
@@ -216,9 +231,36 @@ func (tm *TransportModule) Cancel() error {
 	return nil
 }
 
-// Clean up the Transport Module by closing all connections pushed into the Transport Module.
-func (tm *TransportModule) Cleanup() {
-	// clean up pushed files
+// stopWorker ends a worker that does not react to the cancel pipe, waits for it to exit and returns
+// its error. This may take forever if the worker is in a host function that waits for something else
+// than a connection that was pushed into the Transport Module.
+func (tm *TransportModule) stopWorker() error {
+	// This ends WebAssembly code, unless CloseOnContextDone is disabled.
+	tm.core.ContextCancel()
+
+	// It does not end a host function that waits for a connection, like poll_oneoff. Shutting the
+	// connection down does. Closing it does not on Linux and macOS, and if it comes too early, the
+	// host function can miss the shutdown. So only close it if it is still needed, which may be
+	// the case on Windows.
+	tm.pushedConnMutex.RLock()
+	for _, conn := range tm.pushedConn {
+		if conn, ok := conn.(*net.TCPConn); ok {
+			_ = conn.CloseRead()
+			_ = conn.CloseWrite()
+		}
+	}
+	tm.pushedConnMutex.RUnlock()
+
+	select {
+	case err := <-tm.backgroundWorker.chanWorkerErr:
+		return err
+	case <-time.After(time.Second):
+		tm.closePushedConns()
+		return <-tm.backgroundWorker.chanWorkerErr
+	}
+}
+
+func (tm *TransportModule) closePushedConns() {
 	var keyList []int32
 	tm.pushedConnMutex.Lock()
 	for k, v := range tm.pushedConn {
@@ -233,6 +275,12 @@ func (tm *TransportModule) Cleanup() {
 		delete(tm.pushedConn, k)
 	}
 	tm.pushedConnMutex.Unlock()
+}
+
+// Clean up the Transport Module by closing all connections pushed into the Transport Module.
+func (tm *TransportModule) Cleanup() {
+	// clean up pushed files
+	tm.closePushedConns()
 
 	// clean up deferred functions
 	tm.deferredFuncs = nil

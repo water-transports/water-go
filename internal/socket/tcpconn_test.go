@@ -1,6 +1,7 @@
 package socket_test
 
 import (
+	"io"
 	"runtime"
 	"testing"
 	"time"
@@ -34,5 +35,47 @@ func TestTCPConnPair(t *testing.T) {
 	err = testIO(c2, c1, 1000, 1024, 0)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLinger(t *testing.T) {
+	for name, closePeer := range map[string]bool{"peer closes": true, "peer does not close": false} {
+		t.Run(name, func(t *testing.T) {
+			conn, peer, err := socket.TCPConnPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			defer peer.Close()
+			if _, err := conn.Write([]byte("hello")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := peer.Write([]byte("never read")); err != nil {
+				t.Fatal(err)
+			}
+
+			timeout := time.Minute
+			if !closePeer {
+				timeout = 50 * time.Millisecond
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				socket.Linger(conn, timeout)
+			}()
+
+			_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if data, err := io.ReadAll(peer); err != nil || string(data) != "hello" {
+				t.Fatalf("read %q, %v, want hello", data, err)
+			}
+			if closePeer {
+				_ = peer.Close()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Linger did not return")
+			}
+		})
 	}
 }

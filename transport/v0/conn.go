@@ -20,6 +20,9 @@ type Conn struct {
 	// the caller of water API by allowing the caller to Read() and Write() to it.
 	callerConn net.Conn // the connection from the caller, usually a *net.TCPConnPair
 
+	// reverseCallerConn is the WATM's end of callerConn.
+	reverseCallerConn *net.TCPConn
+
 	// srcConn is used by AcceptV0() and RelayV0(). It is used
 	// to talk to a remote source by accepting a connection from it.
 	srcConn net.Conn // the connection from the remote source, usually a *net.TCPConn
@@ -66,6 +69,7 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 		}
 	}
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.dstConn, err = conn.tm.DialFrom(reverseCallerConn)
 	if err != nil {
@@ -114,6 +118,7 @@ func accept(core water.Core) (c water.Conn, err error) {
 	}
 
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.srcConn, err = conn.tm.AcceptFor(reverseCallerConn)
 	if err != nil {
@@ -194,6 +199,9 @@ func (c *Conn) closeOnWorkerError() {
 
 	err := <-tm.WorkerErrored()
 	log.LDebugf(core.Logger(), "water: WATMv0: worker thread returned: %v", err)
+	if c.reverseCallerConn != nil { // not a relay
+		socket.Linger(c.reverseCallerConn, lingerTimeout)
+	}
 	_ = c.closeTransportModule()
 }
 
@@ -205,7 +213,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return 0, errors.New("water: cannot read, (*RuntimeConn).uoConn is nil")
 	}
 
-	return c.callerConn.Read(b)
+	n, err = c.callerConn.Read(b)
+	if err == io.EOF && c.reverseCallerConn != nil {
+		// The caller has read everything, so closeOnWorkerError does not have to wait anymore.
+		_ = c.reverseCallerConn.SetReadDeadline(time.Now())
+	}
+	return n, err
 }
 
 // Write implements the net.Conn interface.
@@ -283,6 +296,10 @@ const (
 
 	// closeTimeout is how long Close waits for the worker after that.
 	closeTimeout = 5 * time.Second
+
+	// lingerTimeout is how long the caller has to read what is left after the worker has exited.
+	// What it writes until then is discarded.
+	lingerTimeout = 5 * time.Minute
 )
 
 // closeTransportModule closes everything but the caller's end of the Conn, from which the caller

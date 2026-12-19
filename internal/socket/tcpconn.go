@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/refraction-networking/water/internal/log"
 )
@@ -51,6 +52,18 @@ func TCPConnPair(address ...string) (c1, c2 *net.TCPConn, err error) {
 	}
 
 	return c1, c2, l.Close()
+}
+
+// Linger lets the peer of conn read everything that was sent to it, and then io.EOF. Call it before
+// closing conn.
+//
+// Closing resets the connection if the peer has written something that was not read, or if it does so
+// later. The peer then loses what it has not received yet. So this discards what the peer writes until
+// it closes its end, or until the timeout. Setting an earlier read deadline on conn ends it earlier.
+func Linger(conn *net.TCPConn, timeout time.Duration) {
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	_ = conn.CloseWrite()
+	_, _ = io.Copy(io.Discard, conn)
 }
 
 // TCPConnWrap wraps an io.Reader/io.Writer/io.Closer

@@ -20,6 +20,9 @@ type Conn struct {
 	// It is a connection between WATM and the caller of this library.
 	callerConn net.Conn // currently, only net.TCPConn is supported. TODO: support more connection types
 
+	// reverseCallerConn is the WATM's end of callerConn.
+	reverseCallerConn *net.TCPConn
+
 	// srcConn is used by Listener and Relay modes.
 	// It is a connection from the remote dialing source to WATM.
 	srcConn net.Conn // currently, only net.TCPConn is supported. TODO: support more connection types
@@ -68,6 +71,7 @@ func dialFixed(core water.Core, shared sharedRuntime) (c water.Conn, err error) 
 		}
 	}
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.dstConn, err = conn.tm.DialFixedFrom(reverseCallerConn)
 	if err != nil {
@@ -124,6 +128,7 @@ func dial(core water.Core, shared sharedRuntime, network, address string) (c wat
 		}
 	}
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.dstConn, err = conn.tm.DialFrom(reverseCallerConn)
 	if err != nil {
@@ -172,6 +177,7 @@ func accept(core water.Core, shared sharedRuntime) (c water.Conn, err error) {
 	}
 
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.srcConn, err = conn.tm.AcceptFor(reverseCallerConn)
 	if err != nil {
@@ -261,13 +267,13 @@ func (c *Conn) closeOnWorkerError() {
 
 	if err := tm.WaitWorker(); err != nil { // block until worker thread returns
 		log.LErrorf(core.Logger(), "water: WATMv1: worker thread returned with error: %v", err)
-		_ = c.closeTransportModule()
 	} else {
 		log.LDebugf(core.Logger(), "water: WATMv1: worker thread returned")
-		if c.callerConn == nil { // The relay owns this connection.
-			c.Close()
-		}
 	}
+	if c.reverseCallerConn != nil { // not a relay
+		socket.Linger(c.reverseCallerConn, lingerTimeout)
+	}
+	_ = c.closeTransportModule()
 }
 
 // Read implements the net.Conn interface.
@@ -278,7 +284,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return 0, errors.New("water: cannot read, (*RuntimeConn).uoConn is nil")
 	}
 
-	return c.callerConn.Read(b)
+	n, err = c.callerConn.Read(b)
+	if err == io.EOF && c.reverseCallerConn != nil {
+		// The caller has read everything, so closeOnWorkerError does not have to wait anymore.
+		_ = c.reverseCallerConn.SetReadDeadline(time.Now())
+	}
+	return n, err
 }
 
 // Write implements the net.Conn interface.
@@ -356,6 +367,10 @@ const (
 
 	// closeTimeout is how long Close waits for the worker after that.
 	closeTimeout = 5 * time.Second
+
+	// lingerTimeout is how long the caller has to read what is left after the worker has exited.
+	// What it writes until then is discarded.
+	lingerTimeout = 5 * time.Minute
 )
 
 // closeTransportModule closes everything but the caller's end of the Conn, from which the caller

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -28,35 +29,90 @@ func TestConnCloseClosesCallerSocket(t *testing.T) {
 	}
 }
 
-func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
-	conn, peer := dialPeer(t, t.Context(), t.Context())
-	if _, err := peer.Write([]byte("hello")); err != nil {
-		t.Fatal(err)
-	}
-	if err := peer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		for {
-			conn.tmMutex.Lock()
+// When the peer closes, the caller gets io.EOF after everything else, and the module is closed, but
+// not earlier.
+func TestConnEndsWhenPeerCloses(t *testing.T) {
+	for _, role := range []string{"dialer", "listener"} {
+		t.Run(role, func(t *testing.T) {
+			conn, peer := connectPeer(t, role)
 			tm := conn.tm
-			conn.tmMutex.Unlock()
-			if tm == nil {
-				return
+			if _, err := peer.Write([]byte("hello")); err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	waitFor(t, closed)
+			if err := peer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("the worker exited with %v", <-tm.WorkerErrored())
+			time.Sleep(50 * time.Millisecond)
+			if tm.Core() == nil {
+				t.Fatal("the module was closed before the caller had read everything")
+			}
 
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if data, err := io.ReadAll(conn); err != nil || string(data) != "hello" {
-		t.Fatalf("read %q, %v after the worker exited, want hello", data, err)
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if data, err := io.ReadAll(conn); err != nil || string(data) != "hello" {
+				t.Fatalf("read %q, %v, want hello", data, err)
+			}
+			for deadline := time.Now().Add(5 * time.Second); tm.Core() != nil; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the module was not closed after the caller had read everything")
+				}
+			}
+			if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("another read returned %v, want io.EOF", err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatalf("first Close returned %v", err)
+			}
+		})
 	}
-	if err := conn.Close(); err != nil {
-		t.Fatalf("first Close returned %v", err)
+}
+
+// The caller gets everything that the worker sent before it exited, and then io.EOF, even if it
+// writes something that the worker did not read. Then everything is closed.
+func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
+	for name, exitErr := range map[string]error{"success": nil, "error": syscall.EPIPE} {
+		t.Run(name, func(t *testing.T) {
+			tm := newInitializedModule(t)
+			reverseCallerConn, callerConn, err := socket.TCPConnPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tm.PushConn(reverseCallerConn); err != nil {
+				t.Fatal(err)
+			}
+			const size = 8 << 20 // a part of it is still in the buffers when the worker exits
+			startWorker(t, tm, func() error {
+				if _, err := reverseCallerConn.Write(make([]byte, size)); err != nil {
+					return err
+				}
+				return exitErr
+			})
+			conn := &Conn{tm: tm, callerConn: callerConn, reverseCallerConn: reverseCallerConn}
+			closed := make(chan struct{})
+			go func() {
+				conn.closeOnWorkerError()
+				close(closed)
+			}()
+
+			_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+			buf := make([]byte, 64<<10)
+			for read := 0; ; {
+				n, err := conn.Read(buf)
+				if read += n; err != nil {
+					if err != io.EOF || read != size {
+						t.Fatalf("read %d of %d bytes, then %v, want io.EOF", read, size, err)
+					}
+					break
+				}
+				if _, err := conn.Write([]byte("x")); err != nil {
+					t.Fatalf("write after %d of %d bytes were read: %v", read, size, err)
+				}
+			}
+			waitFor(t, closed) // now that everything was read, and not only after Close
+			if err := conn.Close(); err != nil {
+				t.Fatalf("first Close returned %v", err)
+			}
+		})
 	}
 }
 
@@ -259,6 +315,30 @@ func startWorker(t *testing.T, tm *TransportModule, worker func() error) {
 	if err := tm.Worker(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// connectPeer returns both ends of a connection through the WATM.
+func connectPeer(t *testing.T, role string) (*Conn, *net.TCPConn) {
+	t.Helper()
+	if role == "dialer" {
+		return dialPeer(t, t.Context(), t.Context())
+	}
+	peerListener := listenTCP(t)
+	l, err := NewListenerWithContext(t.Context(), &water.Config{TransportModuleBin: wasmPlainInternal, NetworkListener: peerListener})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := net.DialTCP("tcp", nil, peerListener.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn.(*Conn), peer
 }
 
 // dialPeer returns both ends of a connection through the WATM.

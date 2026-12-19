@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -11,10 +12,7 @@ import (
 )
 
 func init() {
-	err := water.RegisterWATMRelay("watm_associate_v1", NewRelayWithContext)
-	if err != nil {
-		panic(err)
-	}
+	registerShared("watm_associate_v1", newRelay)
 }
 
 // Relay implements [water.Relay] utilizing Water WATM API v1.
@@ -24,7 +22,7 @@ type Relay struct {
 	ctx      context.Context
 	running  *atomic.Bool
 
-	dialNetwork, dialAddress string
+	pending sharedRuntime
 
 	water.UnimplementedRelay // embedded to ensure forward compatibility
 }
@@ -41,18 +39,21 @@ func NewRelay(c *water.Config) (water.Relay, error) {
 // [context.Context] without starting it. To start the relay, call [Relay.RelayTo]
 // or [Relay.ListenAndRelayTo].
 //
-// The context is passed to [water.NewCoreWithContext] to control the lifetime of
-// the call to function calls into the WebAssembly module.
+// The context controls calls into each relayed connection's WebAssembly module.
 // If the context is canceled or reaches its deadline, any current and future
 // function call will return with an error.
 // Call [water.WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to
 // disable this behavior.
 func NewRelayWithContext(ctx context.Context, c *water.Config) (water.Relay, error) {
-	return &Relay{
-		config:  c.Clone(),
-		ctx:     ctx,
-		running: new(atomic.Bool),
-	}, nil
+	return newRelay(ctx, c, nil)
+}
+
+func newRelay(ctx context.Context, c *water.Config, shared sharedRuntime) (water.Relay, error) {
+	r := &Relay{config: c.Clone(), ctx: ctx, running: new(atomic.Bool), pending: shared}
+	if shared != nil {
+		runtime.AddCleanup(r, sharedRuntime.Release, shared)
+	}
+	return r, nil
 }
 
 // RelayTo implements [water.Relay].
@@ -61,31 +62,10 @@ func (r *Relay) RelayTo(network, address string) error {
 		return water.ErrRelayAlreadyStarted
 	}
 
-	if r.config == nil {
-		return fmt.Errorf("water: relaying with nil config is not allowed")
-	}
-
-	r.dialNetwork = network
-	r.dialAddress = address
-
-	var core water.Core
-	var err error
-	for r.running.Load() {
-		core, err = water.NewCoreWithContext(r.ctx, r.config)
-		if err != nil {
-			return err
-		}
-
-		_, err = relay(core, network, address)
-		if err != nil {
-			if r.running.Load() { // errored before closing
-				return err
-			}
-			break
-		}
-	}
-
-	return nil
+	r.configMu.RLock()
+	config := r.config
+	r.configMu.RUnlock()
+	return r.run(config, network, address)
 }
 
 // ListenAndRelayTo implements [water.Relay].
@@ -106,40 +86,70 @@ func (r *Relay) ListenAndRelayTo(lnetwork, laddress, rnetwork, raddress string) 
 		}
 	}()
 
-	config := r.config.Clone()
-	config.NetworkListener = lis
 	r.configMu.Lock()
-	r.config = config
-	r.configMu.Unlock()
-
-	if r.config == nil {
+	config := r.config.Clone()
+	if config == nil {
+		r.configMu.Unlock()
 		return fmt.Errorf("water: relaying with nil config is not allowed")
 	}
+	// Close reads the config under this lock, so exactly one side closes lis.
+	if !r.running.Load() {
+		r.configMu.Unlock()
+		_ = lis.Close()
+		return nil
+	}
+	config.NetworkListener = lis
+	r.config = config
+	r.configMu.Unlock()
+	return r.run(config, rnetwork, raddress)
+}
 
-	r.dialNetwork = rnetwork
-	r.dialAddress = raddress
-
-	var core water.Core
-	for r.running.Load() {
-		core, err = water.NewCoreWithContext(r.ctx, r.config)
+func (r *Relay) run(config *water.Config, network, address string) error {
+	if config == nil {
+		return fmt.Errorf("water: relaying with nil config is not allowed")
+	}
+	shared := r.takePendingRuntime()
+	if shared == nil {
+		var err error
+		shared, err = newSharedRuntime(r.ctx, config)
 		if err != nil {
 			return err
 		}
+	}
+	defer shared.Release()
 
-		_, err = relay(core, rnetwork, raddress)
+	for r.running.Load() {
+		core, err := shared.NewCore(r.ctx, config)
 		if err != nil {
-			if r.running.Load() { // errored before closing
+			return err
+		}
+		if _, err := relay(core, shared, network, address); err != nil {
+			if r.running.Load() {
 				return err
 			}
 			break
 		}
 	}
-
 	return nil
+}
+
+func (r *Relay) takePendingRuntime() sharedRuntime {
+	r.configMu.Lock()
+	defer r.configMu.Unlock()
+	shared := r.pending
+	r.pending = nil
+	return shared
+}
+
+func (r *Relay) releasePendingRuntime() {
+	if shared := r.takePendingRuntime(); shared != nil {
+		shared.Release()
+	}
 }
 
 // Close implements [water.Relay].
 func (r *Relay) Close() error {
+	r.releasePendingRuntime()
 	if !r.running.CompareAndSwap(true, false) {
 		return nil
 	}

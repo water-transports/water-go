@@ -229,21 +229,7 @@ func (tm *TransportModule) Cancel(timeout time.Duration) error {
 
 // Clean up the Transport Module by closing all connections pushed into the Transport Module.
 func (tm *TransportModule) Cleanup() {
-	// clean up pushed files
-	var keyList []int32
-	tm.managedConnsMutex.Lock()
-	for k, v := range tm.managedConns {
-		if v != nil {
-			if err := v.Close(); err != nil {
-				log.LErrorf(tm.Core().Logger(), "water: closing pushed connection failed: %v", err)
-			}
-		}
-		keyList = append(keyList, k)
-	}
-	for _, k := range keyList {
-		delete(tm.managedConns, k)
-	}
-	tm.managedConnsMutex.Unlock()
+	tm.closeManagedConns()
 
 	// clean up deferred functions
 	tm.deferredFuncs = nil
@@ -260,12 +246,40 @@ func (tm *TransportModule) Cleanup() {
 	}
 }
 
+func (tm *TransportModule) closeManagedConns() {
+	var keyList []int32
+	tm.managedConnsMutex.Lock()
+	for k, v := range tm.managedConns {
+		if v != nil {
+			if err := v.Close(); err != nil {
+				log.LErrorf(tm.Core().Logger(), "water: closing pushed connection failed: %v", err)
+			}
+		}
+		keyList = append(keyList, k)
+	}
+	for _, k := range keyList {
+		delete(tm.managedConns, k)
+	}
+	tm.managedConnsMutex.Unlock()
+}
+
 func (tm *TransportModule) Close() error {
 	var err error
 
 	tm.closeOnce.Do(func() {
 		tm.DeferAll()
 		err = tm.Cancel(0) // may wait forever
+		if tm.backgroundWorker != nil && tm.backgroundWorker.controlPipe != nil {
+			// A failed cancel write can leave the worker running.
+			_ = tm.backgroundWorker.controlPipe.Close()
+			if err != nil {
+				tm.core.ContextCancel()
+				// Context cancellation cannot interrupt a blocking socket read.
+				tm.closeManagedConns()
+				_ = tm.WaitWorker()
+			}
+			tm.backgroundWorker.controlPipe = nil
+		}
 		tm.Cleanup()
 		tm.coreMutex.Lock()
 		if tm.core != nil {
@@ -639,6 +653,10 @@ func (tm *TransportModule) Initialize() error {
 }
 
 func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener net.Listener) error {
+	return tm.linkNetworkInterface(dialer, listener, nil)
+}
+
+func (tm *TransportModule) linkNetworkInterface(dialer *networkDialer, listener net.Listener, shared sharedRuntime) error {
 	var waterDial func(
 		networkIovs, networkIovsLen int32,
 		addressIovs, addressIovsLen int32,
@@ -688,15 +706,6 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 		}
 	}
 
-	if err := tm.Core().ImportFunction("env", "water_dial", waterDial); err != nil {
-		if err != water.ErrFuncNotImported {
-			return fmt.Errorf("water: linking dialer function, (*water.Core).ImportFunction: %w", err)
-		} else {
-			log.LWarnf(tm.Core().Logger(), "water: water_dial function not imported by WATM, water.FixedDialer will not work")
-		}
-
-	}
-
 	var waterDialFixed func() (fd int32)
 	if dialer != nil {
 		waterDialFixed = func() (fd int32) {
@@ -717,14 +726,6 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 		}
 	}
 
-	if err := tm.Core().ImportFunction("env", "water_dial_fixed", waterDialFixed); err != nil {
-		if err != water.ErrFuncNotImported {
-			return fmt.Errorf("water: linking dialer function, (*water.Core).ImportFunction: %w", err)
-		} else {
-			log.LWarnf(tm.Core().Logger(), "water: water_dial_fixed function not imported by WATM, water.Dialer will not work")
-		}
-	}
-
 	var waterAccept func() (fd int32)
 	if listener != nil {
 		waterAccept = func() (fd int32) {
@@ -742,6 +743,34 @@ func (tm *TransportModule) LinkNetworkInterface(dialer *networkDialer, listener 
 	} else {
 		waterAccept = func() (fd int32) {
 			return wasip1.EncodeWATERError(syscall.ENODEV) // no such device
+		}
+	}
+
+	if shared != nil {
+		imports, ok := tm.Core().ImportedFunctions()["env"]
+		if !ok {
+			return fmt.Errorf("water: linking network functions: %w", water.ErrModuleNotImported)
+		}
+		if _, ok := imports["water_accept"]; !ok && listener != nil {
+			return fmt.Errorf("water: linking listener function: %w", water.ErrFuncNotImported)
+		}
+		return shared.SetHostFuncs(tm.Core(), waterDial, waterDialFixed, waterAccept)
+	}
+
+	if err := tm.Core().ImportFunction("env", "water_dial", waterDial); err != nil {
+		if err != water.ErrFuncNotImported {
+			return fmt.Errorf("water: linking dialer function, (*water.Core).ImportFunction: %w", err)
+		} else {
+			log.LWarnf(tm.Core().Logger(), "water: water_dial function not imported by WATM, water.FixedDialer will not work")
+		}
+
+	}
+
+	if err := tm.Core().ImportFunction("env", "water_dial_fixed", waterDialFixed); err != nil {
+		if err != water.ErrFuncNotImported {
+			return fmt.Errorf("water: linking dialer function, (*water.Core).ImportFunction: %w", err)
+		} else {
+			log.LWarnf(tm.Core().Logger(), "water: water_dial_fixed function not imported by WATM, water.Dialer will not work")
 		}
 	}
 

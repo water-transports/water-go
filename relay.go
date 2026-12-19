@@ -47,7 +47,7 @@ type Relay interface {
 type newRelayFunc func(context.Context, *Config) (Relay, error)
 
 var (
-	knownRelayVersions = make(map[string]newRelayFunc)
+	knownRelayVersions = make(map[string]watmFactory[Relay])
 
 	ErrRelayAlreadyRegistered = errors.New("water: relay already registered")
 	ErrRelayVersionNotFound   = errors.New("water: relay version not found")
@@ -94,11 +94,7 @@ func (*UnimplementedRelay) mustEmbedUnimplementedRelay() {} //nolint:unused
 // This is not a part of WATER API and should not be used by developers
 // wishing to integrate WATER into their applications.
 func RegisterWATMRelay(version string, relay newRelayFunc) error {
-	if _, ok := knownRelayVersions[version]; ok {
-		return ErrRelayAlreadyRegistered
-	}
-	knownRelayVersions[version] = relay
-	return nil
+	return registerFactory(knownRelayVersions, version, watmFactory[Relay]{legacy: relay}, ErrRelayAlreadyRegistered)
 }
 
 // NewRelay creates a new [Relay] from the given [Config].
@@ -124,21 +120,5 @@ func NewRelay(c *Config) (Relay, error) {
 // Call [WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to disable
 // this behavior.
 func NewRelayWithContext(ctx context.Context, c *Config) (Relay, error) {
-	exports, err := watmExports(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-
-	// Search through all exported names and match them to potential
-	// Listener versions.
-	//
-	// TODO: detect the version of the WebAssembly Transport Module
-	// in a more organized way.
-	for exportName := range exports {
-		if f, ok := knownRelayVersions[exportName]; ok {
-			return f(ctx, c)
-		}
-	}
-
-	return nil, ErrRelayVersionNotFound
+	return newVersionedTransport(ctx, c, knownRelayVersions, ErrRelayVersionNotFound)
 }

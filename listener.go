@@ -39,7 +39,7 @@ type Listener interface {
 type newListenerFunc func(context.Context, *Config) (Listener, error)
 
 var (
-	knownListenerVersions = make(map[string]newListenerFunc)
+	knownListenerVersions = make(map[string]watmFactory[Listener])
 
 	ErrListenerAlreadyRegistered = errors.New("water: listener already registered")
 	ErrListenerVersionNotFound   = errors.New("water: listener version not found")
@@ -66,11 +66,7 @@ func (*UnimplementedListener) mustEmbedUnimplementedListener() {} //nolint:unuse
 // This is not a part of WATER API and should not be used by developers
 // wishing to integrate WATER into their applications.
 func RegisterWATMListener(version string, listener newListenerFunc) error {
-	if _, ok := knownListenerVersions[version]; ok {
-		return ErrListenerAlreadyRegistered
-	}
-	knownListenerVersions[version] = listener
-	return nil
+	return registerFactory(knownListenerVersions, version, watmFactory[Listener]{legacy: listener}, ErrListenerAlreadyRegistered)
 }
 
 // NewListener creates a new [Listener] from the given [Config].
@@ -96,21 +92,5 @@ func NewListener(c *Config) (Listener, error) {
 // Call [WazeroRuntimeConfigFactory.SetCloseOnContextDone] with false to disable
 // this behavior.
 func NewListenerWithContext(ctx context.Context, c *Config) (Listener, error) {
-	exports, err := watmExports(ctx, c)
-	if err != nil {
-		return nil, err
-	}
-
-	// Search through all exported names and match them to potential
-	// Listener versions.
-	//
-	// TODO: detect the version of the WebAssembly Transport Module
-	// in a more organized way.
-	for exportName := range exports {
-		if f, ok := knownListenerVersions[exportName]; ok {
-			return f(ctx, c)
-		}
-	}
-
-	return nil, ErrListenerVersionNotFound
+	return newVersionedTransport(ctx, c, knownListenerVersions, ErrListenerVersionNotFound)
 }

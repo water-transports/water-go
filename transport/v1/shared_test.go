@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"runtime"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,17 +22,20 @@ var sharedPlain []byte
 func TestCanceledDialDisposesSetupResult(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	started := make(chan struct{})
 	ready := make(chan struct{})
 	defer closeIfOpen(ready)
 	conn := &closeTrackedConn{closed: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
-		_, err := dialWithContext(ctx, func() (water.Conn, error) {
+		_, err := dialWithContext(ctx, func(context.Context) (water.Conn, error) {
+			close(started)
 			<-ready
 			return conn, nil
 		})
 		done <- err
 	}()
+	waitFor(t, started)
 	cancel()
 	if err := waitFor(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("dial returned %v, want context canceled", err)
@@ -58,11 +60,12 @@ func (c *closeTrackedConn) Close() error {
 
 func TestCanceledDialClosesCallerSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	defer cancel()
 	caller, peer := net.Pipe()
 	defer caller.Close()
 	defer peer.Close()
-	_, err := dialWithContext(ctx, func() (water.Conn, error) {
+	_, err := dialWithContext(ctx, func(context.Context) (water.Conn, error) {
+		cancel()
 		return &Conn{callerConn: caller}, nil
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -417,9 +420,10 @@ func TestDialContextsAndOwnerLifetime(t *testing.T) {
 	checkTransfer(t, firstPeer, first)
 	second, secondPeer := dial(t.Context())
 	cancelFirst()
-	if err := firstModuleCtx.Err(); !errors.Is(err, context.Canceled) {
-		t.Fatalf("first core's context after dial cancellation = %v, want context canceled", err)
+	if err := firstModuleCtx.Err(); err != nil {
+		t.Fatalf("first core's context after dial cancellation = %v, want nil", err)
 	}
+	checkTransfer(t, firstPeer, first)
 	_ = first.Close()
 	dialer = nil
 	waitForRelease(t, shared, cfg)
@@ -500,18 +504,16 @@ func closeIfOpen(ch chan struct{}) {
 	}
 }
 
-type loadingCoreContext struct {
-	context.Context
-	once            sync.Once
+// pausedRuntime pauses NewCore before the core is counted.
+type pausedRuntime struct {
+	sharedRuntime
 	loading, resume chan struct{}
 }
 
-func (c *loadingCoreContext) Value(key any) any {
-	c.once.Do(func() {
-		close(c.loading)
-		<-c.resume
-	})
-	return c.Context.Value(key)
+func (r *pausedRuntime) NewCore(ctx context.Context, cfg *water.Config) (water.Core, error) {
+	close(r.loading)
+	<-r.resume
+	return r.sharedRuntime.NewCore(ctx, cfg)
 }
 
 func TestOwnerStaysAliveDuringCoreAcquisition(t *testing.T) {
@@ -522,14 +524,18 @@ func TestOwnerStaysAliveDuringCoreAcquisition(t *testing.T) {
 		}
 		t.Run(mode, func(t *testing.T) {
 			cfg := &water.Config{TransportModuleBin: []byte("\x00asm\x01\x00\x00\x00")}
-			base, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			ctx := &loadingCoreContext{Context: base, loading: make(chan struct{}), resume: make(chan struct{})}
-			defer close(ctx.resume)
+			shared, err := newSharedRuntime(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			paused := &pausedRuntime{sharedRuntime: shared, loading: make(chan struct{}), resume: make(chan struct{})}
+			defer close(paused.resume)
 			done := make(chan error, 1)
-			shared := func() sharedRuntime {
+			func() {
 				if fixed {
-					d, err := NewFixedDialerWithContext(t.Context(), cfg)
+					d, err := newFixedDialer(t.Context(), cfg, paused)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -537,9 +543,9 @@ func TestOwnerStaysAliveDuringCoreAcquisition(t *testing.T) {
 						_, err := d.DialFixedContext(ctx)
 						done <- err
 					}(d)
-					return d.(*FixedDialer).shared
+					return
 				}
-				d, err := NewDialerWithContext(t.Context(), cfg)
+				d, err := newDialer(t.Context(), cfg, paused)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -547,9 +553,8 @@ func TestOwnerStaysAliveDuringCoreAcquisition(t *testing.T) {
 					_, err := d.DialContext(ctx, "tcp", "unused")
 					done <- err
 				}(d)
-				return d.(*Dialer).shared
 			}()
-			waitFor(t, ctx.loading)
+			waitFor(t, paused.loading)
 			cancel()
 			if err := waitFor(t, done); !errors.Is(err, context.Canceled) {
 				t.Fatalf("dial returned %v, want context canceled", err)

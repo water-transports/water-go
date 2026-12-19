@@ -21,7 +21,8 @@ type FixedDialer struct {
 	water.UnimplementedFixedDialer // embedded to ensure forward compatibility
 }
 
-// NewFixedDialerWithContext creates a fixed dialer with ctx as its default dial context.
+// NewFixedDialerWithContext creates a fixed dialer with ctx as its default dial context. ctx does
+// not affect a Conn once it is returned.
 func NewFixedDialerWithContext(ctx context.Context, c *water.Config) (water.FixedDialer, error) {
 	shared, err := newSharedRuntime(ctx, c)
 	if err != nil {
@@ -40,11 +41,17 @@ func (f *FixedDialer) DialFixed() (conn water.Conn, err error) {
 	return f.DialFixedContext(f.ctx)
 }
 
+// DialFixedContext dials the network address provided by the WATM.
+//
+// The context only limits how long dialing may take. Once a Conn is returned, it is not
+// affected if the context is canceled or reaches its deadline, and has to be closed.
+//
+// Implements [water.FixedDialer].
 func (f *FixedDialer) DialFixedContext(ctx context.Context) (conn water.Conn, err error) {
 	if f.shared == nil {
 		return nil, errors.New("water: dialing with nil config is not allowed")
 	}
-	return dialWithContext(ctx, func() (water.Conn, error) {
+	return dialWithContext(ctx, func(ctx context.Context) (water.Conn, error) {
 		shared := f.shared
 		core, err := shared.NewCore(ctx, f.config)
 		runtime.KeepAlive(f)

@@ -165,6 +165,64 @@ func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
 	}
 }
 
+func TestConnCloseSendsRemainingData(t *testing.T) {
+	for range 10 {
+		conn, peer := connectPeer(t, "dialer")
+		if _, err := conn.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if data, err := io.ReadAll(peer); err != nil || string(data) != "hello" {
+			t.Fatalf("the peer read %q, %v, want hello", data, err)
+		}
+	}
+}
+
+// halfClosingPipe is one end of a [net.Pipe] for which CloseWrite does nothing.
+type halfClosingPipe struct{ net.Conn }
+
+func (halfClosingPipe) CloseWrite() error { return nil }
+
+// A WATM that does not exit when the caller's end is closed is told to, but not too early, because
+// it may still be sending.
+func TestConnCloseTellsWorkerToExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm := newInitializedModule(t, t.Context())
+		exitR, exitW := net.Pipe()
+		startWorker(t, tm, func() error {
+			_, err := exitR.Read(make([]byte, 1))
+			return err
+		})
+		_ = tm.backgroundWorker.controlPipe.Close()
+		tm.backgroundWorker.controlPipe = &CtrlPipe{Conn: exitW}
+		callerConn, _ := net.Pipe()
+		conn := &Conn{tm: tm, callerConn: halfClosingPipe{callerConn}}
+		start := time.Now()
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d != closeTimeout {
+			t.Fatalf("the worker was told to exit after %v, want %v", d, closeTimeout)
+		}
+	})
+}
+
+// If the setup fails, no worker is running that Close could wait for.
+func TestSetupErrorDoesNotWaitForWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		callerConn, _ := net.Pipe()
+		conn := &Conn{tm: newInitializedModule(t, t.Context()), callerConn: halfClosingPipe{callerConn}}
+		start := time.Now()
+		conn.closeOnSetupError(errors.New("setup failed"))
+		if d := time.Since(start); d != 0 {
+			t.Fatalf("it took %v to clean up", d)
+		}
+	})
+}
+
 // startWorker runs worker in place of the WATM's worker, which reacts to the control pipe.
 func startWorker(t *testing.T, tm *TransportModule, worker func() error) {
 	t.Helper()
@@ -191,6 +249,11 @@ func TestCloseEndsWorkerAfterTimeout(t *testing.T) {
 }
 
 func TestConnCloseLetsWorkerFinish(t *testing.T) {
+	t.Run("relay", func(t *testing.T) { testConnCloseLetsWorkerFinish(t, false) })
+	t.Run("caller", func(t *testing.T) { testConnCloseLetsWorkerFinish(t, true) })
+}
+
+func testConnCloseLetsWorkerFinish(t *testing.T, hasCaller bool) {
 	synctest.Test(t, func(t *testing.T) {
 		tm := newInitializedModule(t, t.Context())
 		ctx := tm.Core().Context()
@@ -200,6 +263,10 @@ func TestConnCloseLetsWorkerFinish(t *testing.T) {
 			return nil
 		})
 		conn := &Conn{tm: tm}
+		if hasCaller {
+			callerConn, _ := net.Pipe()
+			conn.callerConn = halfClosingPipe{callerConn}
+		}
 		start := time.Now()
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
@@ -228,6 +295,7 @@ func TestConnCloseDiscardsUnreadData(t *testing.T) {
 			return err
 		})
 		conn := &Conn{tm: tm, callerConn: callerConn}
+		_ = callerConn.SetDeadline(time.Now()) // the caller may have used this to end its reads
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}

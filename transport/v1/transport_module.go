@@ -880,7 +880,7 @@ func (tm *TransportModule) StartWorker() error {
 		defer close(tm.backgroundWorker.exited)
 		_, err := tm.backgroundWorker._start()
 		if err != nil && !errors.Is(err, syscall.ECANCELED) {
-			log.LErrorf(tm.Core().Logger(), "water: WATM worker thread exited with error: %v", err)
+			log.LDebugf(tm.Core().Logger(), "water: WATM worker thread exited with error: %v", err)
 			tm.backgroundWorker.exitedWith.Store(err)
 		} else {
 			// tm.backgroundWorker.exitedWith.Store(nil) // can't store nil value

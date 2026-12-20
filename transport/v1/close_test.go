@@ -116,10 +116,48 @@ func TestConnEndsWhenPeerCloses(t *testing.T) {
 	}
 }
 
-// The caller gets everything that the worker sent before it exited, and then io.EOF, even if it
-// writes something that the worker did not read. Then everything is closed.
+// When the peer resets the connection, the caller gets an error and not io.EOF, also if it only writes.
+func TestConnFailsWhenPeerResets(t *testing.T) {
+	for _, role := range []string{"dialer", "fixed dialer", "listener"} {
+		t.Run(role, func(t *testing.T) {
+			conn, peer := connectPeer(t, role)
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = peer.SetLinger(0)
+			if err := peer.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			check := func(op string, err error) {
+				t.Helper()
+				if opErr, ok := err.(*net.OpError); !ok || opErr.Op != op || !errors.Is(err, syscall.EIO) {
+					t.Fatalf("%s returned %v, want a net.OpError with EIO", op, err)
+				}
+			}
+			var err error
+			for err == nil { // until the worker has noticed
+				_, err = conn.Write([]byte("x"))
+			}
+			check("write", err)
+			for range 2 {
+				_, err = conn.Read(make([]byte, 1))
+				check("read", err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatalf("first Close returned %v", err)
+			}
+		})
+	}
+}
+
+// The caller gets everything that the worker sent before it exited, and then io.EOF or an error if
+// the worker failed, even if it writes something that the worker did not read. Then everything is
+// closed.
 func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
-	for name, exitErr := range map[string]error{"success": nil, "error": syscall.EPIPE} {
+	for name, test := range map[string]struct{ exitErr, want error }{
+		"success":    {nil, io.EOF},
+		"older WATM": {syscall.EPIPE, io.EOF}, // which returns this whenever a connection ends
+		"failure":    {syscall.EIO, syscall.EIO},
+	} {
 		t.Run(name, func(t *testing.T) {
 			tm := newInitializedModule(t, t.Context())
 			reverseCallerConn, callerConn, err := socket.TCPConnPair()
@@ -134,9 +172,9 @@ func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
 				if _, err := reverseCallerConn.Write(make([]byte, size)); err != nil {
 					return err
 				}
-				return exitErr
+				return test.exitErr
 			})
-			conn := &Conn{tm: tm, callerConn: callerConn, reverseCallerConn: reverseCallerConn}
+			conn := &Conn{tm: tm, callerConn: callerConn, reverseCallerConn: reverseCallerConn, dstConn: callerConn}
 			closed := make(chan struct{})
 			go func() {
 				conn.closeOnWorkerError()
@@ -148,12 +186,12 @@ func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
 			for read := 0; ; {
 				n, err := conn.Read(buf)
 				if read += n; err != nil {
-					if err != io.EOF || read != size {
-						t.Fatalf("read %d of %d bytes, then %v, want io.EOF", read, size, err)
+					if !errors.Is(err, test.want) || read != size {
+						t.Fatalf("read %d of %d bytes, then %v, want %v", read, size, err, test.want)
 					}
 					break
 				}
-				if _, err := conn.Write([]byte("x")); err != nil {
+				if _, err := conn.Write([]byte("x")); err != nil && !errors.Is(err, test.want) {
 					t.Fatalf("write after %d of %d bytes were read: %v", read, size, err)
 				}
 			}

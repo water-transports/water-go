@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/refraction-networking/water"
@@ -35,6 +36,9 @@ type Conn struct {
 	tmMutex sync.Mutex
 
 	closed atomic.Bool
+
+	// failure is the error that the WATM has exited with. It stays nil after a normal end.
+	failure atomic.Pointer[error]
 
 	water.UnimplementedConn // embedded to ensure forward compatibility
 }
@@ -199,6 +203,9 @@ func (c *Conn) closeOnWorkerError() {
 
 	err := <-tm.WorkerErrored()
 	log.LDebugf(core.Logger(), "water: WATMv0: worker thread returned: %v", err)
+	if err != nil && !errors.Is(err, syscall.EPIPE) { // older WATMs return EPIPE at a normal end
+		c.failure.Store(&err) // before the caller can read io.EOF
+	}
 	if c.reverseCallerConn != nil { // not a relay
 		socket.Linger(c.reverseCallerConn, lingerTimeout)
 	}
@@ -208,6 +215,9 @@ func (c *Conn) closeOnWorkerError() {
 // Read implements the net.Conn interface.
 //
 // It calls to the underlying user-oriented connection's [net.Conn.Read] method.
+//
+// After everything that was received, it returns io.EOF, or an error if the WATM has exited with
+// one, for example because the connection was reset.
 func (c *Conn) Read(b []byte) (n int, err error) {
 	if c.callerConn == nil {
 		return 0, errors.New("water: cannot read, (*RuntimeConn).uoConn is nil")
@@ -217,6 +227,9 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	if err == io.EOF && c.reverseCallerConn != nil {
 		// The caller has read everything, so closeOnWorkerError does not have to wait anymore.
 		_ = c.reverseCallerConn.SetReadDeadline(time.Now())
+		if failure := c.failed("read"); failure != nil {
+			return n, failure
+		}
 	}
 	return n, err
 }
@@ -224,9 +237,15 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 // Write implements the net.Conn interface.
 //
 // It calls to the underlying user-oriented connection's [net.Conn.Write] method.
+//
+// It returns an error if the WATM has exited with one.
 func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.callerConn == nil {
 		return 0, errors.New("water: cannot write, (*RuntimeConn).uoConn is nil")
+	}
+
+	if err := c.failed("write"); err != nil { // nobody would send b
+		return 0, err
 	}
 
 	n, err = c.callerConn.Write(b)
@@ -240,6 +259,21 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		return n, io.ErrShortWrite
 	} else {
 		return n, errors.New("invalid write result") // io.errInvalidWrite
+	}
+}
+
+// failed returns the error for op if the WATM has exited with an error, and nil otherwise.
+func (c *Conn) failed(op string) error {
+	failure := c.failure.Load()
+	if failure == nil {
+		return nil
+	}
+	return &net.OpError{
+		Op:     op,
+		Net:    "tcp",
+		Source: c.LocalAddr(),
+		Addr:   c.RemoteAddr(),
+		Err:    fmt.Errorf("WATM exited with error: %w", *failure),
 	}
 }
 

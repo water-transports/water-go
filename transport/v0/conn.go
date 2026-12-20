@@ -20,6 +20,9 @@ type Conn struct {
 	// the caller of water API by allowing the caller to Read() and Write() to it.
 	callerConn net.Conn // the connection from the caller, usually a *net.TCPConnPair
 
+	// reverseCallerConn is the WATM's end of callerConn.
+	reverseCallerConn *net.TCPConn
+
 	// srcConn is used by AcceptV0() and RelayV0(). It is used
 	// to talk to a remote source by accepting a connection from it.
 	srcConn net.Conn // the connection from the remote source, usually a *net.TCPConn
@@ -66,6 +69,7 @@ func dial(core water.Core, network, address string) (c water.Conn, err error) {
 		}
 	}
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.dstConn, err = conn.tm.DialFrom(reverseCallerConn)
 	if err != nil {
@@ -114,6 +118,7 @@ func accept(core water.Core) (c water.Conn, err error) {
 	}
 
 	conn.callerConn = callerConn
+	conn.reverseCallerConn = reverseCallerConn
 
 	conn.srcConn, err = conn.tm.AcceptFor(reverseCallerConn)
 	if err != nil {
@@ -169,7 +174,7 @@ func (c *Conn) closeOnSetupError(err error, sockets ...*net.TCPConn) {
 	if err == nil {
 		return
 	}
-	_ = c.Close()
+	_ = c.closeTransportModule() // Close would wait for a worker that was not started
 	for _, sock := range sockets {
 		if sock != nil {
 			_ = sock.Close()
@@ -194,6 +199,9 @@ func (c *Conn) closeOnWorkerError() {
 
 	err := <-tm.WorkerErrored()
 	log.LDebugf(core.Logger(), "water: WATMv0: worker thread returned: %v", err)
+	if c.reverseCallerConn != nil { // not a relay
+		socket.Linger(c.reverseCallerConn, lingerTimeout)
+	}
 	_ = c.closeTransportModule()
 }
 
@@ -205,7 +213,12 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return 0, errors.New("water: cannot read, (*RuntimeConn).uoConn is nil")
 	}
 
-	return c.callerConn.Read(b)
+	n, err = c.callerConn.Read(b)
+	if err == io.EOF && c.reverseCallerConn != nil {
+		// The caller has read everything, so closeOnWorkerError does not have to wait anymore.
+		_ = c.reverseCallerConn.SetReadDeadline(time.Now())
+	}
+	return n, err
 }
 
 // Write implements the net.Conn interface.
@@ -235,25 +248,35 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 // It will close both the network connection AND the WASM module, then
 // the user-facing net.Conn will be closed.
 //
-// If the WATM does not exit within about 5 seconds, for example because it is still
-// sending, Close returns and gives it up to 5 minutes to finish in the background.
+// The WATM still sends what was written before, and then exits. If that takes longer than
+// about 5 seconds, Close returns and gives it up to 5 minutes to finish in the background.
 func (c *Conn) Close() (err error) {
 	if !c.closed.CompareAndSwap(false, true) {
 		err = errors.New("water: already closed")
 		return err
 	}
 
+	// Only close the writing half first. The worker then sends what is left, and exits when it
+	// reaches the end. If it is told to exit, it drops what is left.
+	conn, ok := c.callerConn.(interface{ CloseWrite() error })
+	ended := ok && conn.CloseWrite() == nil
+
 	var tmErr error
 	closed := make(chan struct{})
 	go func() {
-		tmErr = c.closeTransportModule()
-		close(closed)
+		defer close(closed)
+		if ended && c.workerExits(closeTimeout) {
+			_ = c.closeTransportModule() // some WATMs return an error at the end
+		} else {
+			tmErr = c.closeTransportModule()
+		}
 	}()
 	if c.callerConn != nil {
 		defer c.callerConn.Close()
 
 		// A worker that waits for the caller to read does not notice that it has to exit. And
 		// closing the caller's end with unread data resets it, which loses what is still to be sent.
+		_ = c.callerConn.SetReadDeadline(time.Time{})
 		go func() { _, _ = io.Copy(io.Discard, c.callerConn) }()
 	}
 
@@ -281,9 +304,32 @@ const (
 	// callerCloseDelay is how long Close waits for the worker before it closes the caller's end.
 	callerCloseDelay = 100 * time.Millisecond
 
-	// closeTimeout is how long Close waits for the worker after that.
+	// closeTimeout is how long the worker has to exit by itself when the Conn is closed. After
+	// that, Close returns, and the worker is told to exit.
 	closeTimeout = 5 * time.Second
+
+	// lingerTimeout is how long the caller has to read what is left after the worker has exited.
+	// What it writes until then is discarded.
+	lingerTimeout = 5 * time.Minute
 )
+
+// workerExits reports whether the worker exits by itself before the timeout.
+func (c *Conn) workerExits(timeout time.Duration) bool {
+	c.tmMutex.Lock()
+	tm := c.tm
+	c.tmMutex.Unlock()
+	if tm == nil { // it has exited and everything is closed
+		return true
+	}
+
+	select {
+	case err := <-tm.WorkerErrored():
+		_ = err // closeOnWorkerError logs it
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
 
 // closeTransportModule closes everything but the caller's end of the Conn, from which the caller
 // may still have to read what the WATM received.

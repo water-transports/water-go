@@ -232,11 +232,18 @@ func TestConnWriteFailsAfterWorkerExit(t *testing.T) {
 			go conn.closeOnWorkerError()
 
 			_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+			_, err = conn.Write(make([]byte, 64<<20))
+			for err == nil && runtime.GOOS == "windows" {
+				// If nothing else waits to be sent, Windows accepts a write of any size at once, also
+				// with plain TCP. So the worker exits after this write, and a later one has to fail.
+				time.Sleep(time.Millisecond)
+				_, err = conn.Write([]byte("x"))
+			}
 			for range 2 { // and not only once
-				_, err := conn.Write(make([]byte, 64<<20))
 				if opErr, ok := err.(*net.OpError); !ok || opErr.Op != "write" || !errors.Is(err, test.wantWrite) {
 					t.Fatalf("write returned %v, want a net.OpError with %v", err, test.wantWrite)
 				}
+				_, err = conn.Write([]byte("x"))
 			}
 			if data, err := io.ReadAll(conn); !errors.Is(err, test.wantRead) || string(data) != "hello" {
 				t.Fatalf("read %q, then %v, want hello, then %v", data, err, test.wantRead)

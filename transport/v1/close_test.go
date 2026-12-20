@@ -203,6 +203,51 @@ func TestConnReadsRemainingDataAfterWorkerExit(t *testing.T) {
 	}
 }
 
+// If the worker exits during a write, the caller must not take what it wrote for sent. It can still read
+// what is left.
+func TestConnWriteFailsAfterWorkerExit(t *testing.T) {
+	for name, test := range map[string]struct{ exitErr, wantWrite, wantRead error }{
+		"success": {nil, syscall.EPIPE, nil},
+		"failure": {syscall.EIO, syscall.EIO, syscall.EIO},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tm := newInitializedModule(t, t.Context())
+			reverseCallerConn, callerConn, err := socket.TCPConnPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tm.PushConn(reverseCallerConn); err != nil {
+				t.Fatal(err)
+			}
+			startWorker(t, tm, func() error {
+				if _, err := reverseCallerConn.Write([]byte("hello")); err != nil {
+					return err
+				}
+				if _, err := reverseCallerConn.Read(make([]byte, 1)); err != nil { // the caller is writing
+					return err
+				}
+				return test.exitErr
+			})
+			conn := &Conn{tm: tm, callerConn: callerConn, reverseCallerConn: reverseCallerConn, dstConn: callerConn}
+			go conn.closeOnWorkerError()
+
+			_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+			for range 2 { // and not only once
+				_, err := conn.Write(make([]byte, 64<<20))
+				if opErr, ok := err.(*net.OpError); !ok || opErr.Op != "write" || !errors.Is(err, test.wantWrite) {
+					t.Fatalf("write returned %v, want a net.OpError with %v", err, test.wantWrite)
+				}
+			}
+			if data, err := io.ReadAll(conn); !errors.Is(err, test.wantRead) || string(data) != "hello" {
+				t.Fatalf("read %q, then %v, want hello, then %v", data, err, test.wantRead)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatalf("first Close returned %v", err)
+			}
+		})
+	}
+}
+
 func TestConnCloseSendsRemainingData(t *testing.T) {
 	for range 10 {
 		conn, peer := connectPeer(t, "dialer")

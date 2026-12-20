@@ -60,10 +60,24 @@ func TCPConnPair(address ...string) (c1, c2 *net.TCPConn, err error) {
 // Closing resets the connection if the peer has written something that was not read, or if it does so
 // later. The peer then loses what it has not received yet. So this discards what the peer writes until
 // it closes its end, or until the timeout. Setting an earlier read deadline on conn ends it earlier.
-func Linger(conn *net.TCPConn, timeout time.Duration) {
+//
+// A peer that only writes does not notice any of this. So refuseWrites is called after writeTimeout, or
+// after 1 MB was discarded. In the latter case, writes block for a second before, so that a peer that
+// also reads can finish.
+func Linger(conn *net.TCPConn, timeout, writeTimeout time.Duration, refuseWrites func()) {
+	timer := time.AfterFunc(writeTimeout, refuseWrites)
+	defer timer.Stop()
+
 	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	_ = conn.CloseWrite()
-	_, _ = io.Copy(io.Discard, conn)
+	if _, err := io.CopyN(io.Discard, conn, 1<<20); err != nil {
+		return
+	}
+	if timer.Stop() { // not refused yet
+		time.Sleep(time.Second)
+		refuseWrites()
+	}
+	_, _ = io.Copy(io.Discard, conn) // a write may still be blocked
 }
 
 // TCPConnWrap wraps an io.Reader/io.Writer/io.Closer

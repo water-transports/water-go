@@ -37,8 +37,9 @@ type Conn struct {
 
 	closed atomic.Bool
 
-	// failure is the error that the WATM has exited with. It stays nil after a normal end.
-	failure atomic.Pointer[error]
+	// readErr is what Read returns instead of io.EOF, and writeErr is what Write returns. They are
+	// only set after the WATM has exited.
+	readErr, writeErr atomic.Pointer[error]
 
 	water.UnimplementedConn // embedded to ensure forward compatibility
 }
@@ -275,11 +276,18 @@ func (c *Conn) closeOnWorkerError() {
 	} else {
 		log.LDebugf(core.Logger(), "water: WATMv1: worker thread returned: %v", err)
 	}
+	writeTimeout := lingerWriteTimeout
 	if err != nil && !errors.Is(err, syscall.EPIPE) { // older WATMs return EPIPE at a normal end
-		c.failure.Store(&err) // before the caller can read io.EOF
+		err = fmt.Errorf("WATM exited with error: %w", err)
+		c.readErr.Store(&err) // before the caller can read io.EOF
+		c.writeErr.Store(&err)
+		writeTimeout = 0
 	}
 	if c.reverseCallerConn != nil { // not a relay
-		socket.Linger(c.reverseCallerConn, lingerTimeout)
+		socket.Linger(c.reverseCallerConn, lingerTimeout, writeTimeout, func() {
+			err := error(syscall.EPIPE)
+			c.writeErr.CompareAndSwap(nil, &err)
+		})
 	}
 	_ = c.closeTransportModule()
 }
@@ -299,8 +307,8 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 	if err == io.EOF && c.reverseCallerConn != nil {
 		// The caller has read everything, so closeOnWorkerError does not have to wait anymore.
 		_ = c.reverseCallerConn.SetReadDeadline(time.Now())
-		if failure := c.failed("read"); failure != nil {
-			return n, failure
+		if readErr := c.opError("read", &c.readErr); readErr != nil {
+			return n, readErr
 		}
 	}
 	return n, err
@@ -310,17 +318,19 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 //
 // It calls to the underlying user-oriented connection's [net.Conn.Write] method.
 //
-// It returns an error if the WATM has exited with one.
+// Once the WATM has exited, nobody sends b anymore. If it has exited with an error, Write returns
+// that. Otherwise, Write still succeeds until the caller has read everything, because many callers
+// stop reading as soon as writing fails. But it fails after a minute at the latest, or when the
+// caller has written 1 MB more than fits into the socket buffers.
 func (c *Conn) Write(b []byte) (n int, err error) {
 	if c.callerConn == nil {
 		return 0, errors.New("water: cannot write, (*RuntimeConn).uoConn is nil")
 	}
 
-	if err := c.failed("write"); err != nil { // nobody would send b
-		return 0, err
-	}
-
 	n, err = c.callerConn.Write(b)
+	if writeErr := c.opError("write", &c.writeErr); writeErr != nil {
+		return n, writeErr // also if the WATM has exited in the meantime
+	}
 	if err != nil {
 		return n, fmt.Errorf("uoConn.Write: %w", err)
 	}
@@ -334,10 +344,10 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	}
 }
 
-// failed returns the error for op if the WATM has exited with an error, and nil otherwise.
-func (c *Conn) failed(op string) error {
-	failure := c.failure.Load()
-	if failure == nil {
+// opError returns the error for op if err is set, and nil otherwise.
+func (c *Conn) opError(op string, err *atomic.Pointer[error]) error {
+	cause := err.Load()
+	if cause == nil {
 		return nil
 	}
 	return &net.OpError{
@@ -345,7 +355,7 @@ func (c *Conn) failed(op string) error {
 		Net:    "tcp",
 		Source: c.LocalAddr(),
 		Addr:   c.RemoteAddr(),
-		Err:    fmt.Errorf("WATM exited with error: %w", *failure),
+		Err:    *cause,
 	}
 }
 
@@ -415,8 +425,9 @@ const (
 	closeTimeout = 5 * time.Second
 
 	// lingerTimeout is how long the caller has to read what is left after the worker has exited.
-	// What it writes until then is discarded.
-	lingerTimeout = 5 * time.Minute
+	// What it writes until then is discarded, and after lingerWriteTimeout, writing fails.
+	lingerTimeout      = 5 * time.Minute
+	lingerWriteTimeout = time.Minute
 )
 
 // workerExits reports whether the worker exits by itself before the timeout.
